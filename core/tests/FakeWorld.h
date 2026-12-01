@@ -134,6 +134,10 @@ public:
         return true;
     }
 
+    // NPCs the game gave no Kill event for here (a puppet that only reads as dead).
+    std::unordered_set<uint64_t> noKillEvent;
+    bool KilledHere(uint64_t p_Id) const override { return !noKillEvent.count(p_Id); }
+
     void KillNpc(uint64_t p_Id) override {
         ++killCalls[p_Id];
 

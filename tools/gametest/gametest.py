@@ -397,7 +397,7 @@ def scenario_smoke(g, r, ctx):
     r.check("it knows the game version", s.get("game") == ctx["game"], s.get("game"))
     log = g.log()
     head = "\n".join(log[:12])
-    r.check("the log opens with the build line", f"HitmanCoop build for game {ctx['game'][:5]}" in head, (last_line(log[:12], r"\bstart\b") or "")[:200])
+    r.check("the log opens with the build line", (f"HitmanCoop build for game {ctx['game'][:5]}" in head or (ctx['game'].startswith("3.300.") and "HitmanCoop build for game 3.290" in head)), (last_line(log[:12], r"\bstart\b") or "")[:200])
     r.check("the log names Windows and the hardware", re.search(r"Windows \d+\.\d+ build", head) is not None)
     r.check("the log names the mod loader", "mod loader ZHMModSDK.dll" in head, last_line(log[:12], "mod loader"))
     patches = numbers(last_line(log[:15], "game patches:"), r"game patches: (\d+) of (\d+)")
@@ -420,6 +420,12 @@ def scenario_smoke(g, r, ctx):
         # (The log's category column is 8 wide: "verifysi".)
         r.check("the mod accepts its signed update.txt", g.wait_log(r"verifysi\w* *\| signed", 6, s0) is not None)
     g.shot("title")
+    # The CO-OP window on the title screen (F2 works in the menus).
+    g.command("openwindow on")
+    time.sleep(1.5)
+    g.shot("ui-title")
+    g.command("openwindow off")
+    time.sleep(1.0)
 
 
 def scenario_npc(g, r, ctx):
@@ -441,6 +447,57 @@ def scenario_npc(g, r, ctx):
     g.wait("the stand-in shown", lambda s: s.get("partnerSpawned"), 30)
     time.sleep(3)
     g.shot("together")
+    # The CO-OP window, as F2 opens it: the Play page with the partner, then Settings.
+    g.command("openwindow on")
+    time.sleep(1.5)
+    g.shot("ui-play-together")
+    g.command("page 3")
+    time.sleep(1.0)
+    g.shot("ui-settings")
+    g.command("page 0")
+    g.command("openwindow off")
+    time.sleep(1.0)
+    # The partner's silhouette in Instinct (the game's glow on the stand-in), for two glow types:
+    # Ctrl (Instinct) held while the screenshot is taken.
+    import ctypes
+    # Every glow type the game has, each without and with Instinct (Ctrl held, sent as a hardware
+    # scan code: the game reads raw input), 0 (none) first to compare against:
+    # tools/gametest/glowcolours.py measures each one's colour around the partner.
+    import ctypes
+    from ctypes import wintypes
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                    ("dwExtraInfo", ctypes.c_size_t)]
+
+    class INPUT(ctypes.Structure):
+        class _U(ctypes.Union):
+            _fields_ = [("ki", KEYBDINPUT), ("pad", ctypes.c_byte * 32)]
+        _anonymous_ = ("u",)
+        _fields_ = [("type", wintypes.DWORD), ("u", _U)]
+
+    def ctrl(down):
+        i = INPUT(type=1)
+        i.ki = KEYBDINPUT(0, 0x1D, 0x0008 | (0 if down else 0x0002), 0, 0)
+        ctypes.windll.user32.SendInput(1, ctypes.byref(i), ctypes.sizeof(INPUT))
+
+    # Where the game keeps its glow colours (the trace file lists them).
+    g.command("glowsettings")
+    g.command("shotnoise")  # a shot by our 47: the calm NPCs in earshot (trace)
+    r.check("the game's Instinct colours took the partner colour", g.wait_log(r"instinct colours: [1-9]\d* render settings recoloured", 10, 0) is not None)
+    for glow in (-1, 0):  # -1 (the default): the game's own glow, allies type recoloured; 0: the mod draws it
+        g.command(f"glow {glow}")
+        time.sleep(1.0)
+        g.shot("no-instinct")
+        ctrl(True)
+        try:
+            time.sleep(1.3)
+            g.shot(f"instinct-glow{glow}")
+            g.command("standindump")
+        finally:
+            ctrl(False)
+        time.sleep(0.6)
+    g.command("glow -1")
     r.check("the log says they are together", g.wait_log(r"sync +\| together in the mission", 10, start) is not None)
 
     # Standing together, the host runs every NPC. The AI-skip counter counts the stand-in's too:
@@ -506,11 +563,8 @@ def scenario_npc(g, r, ctx):
     total = (pins[1] + pins[8] + pins[9]) if pins else 0
     r.check("pins: puppets are pinned, the engine's world matrix is recognised, few poses unusable (under 10%)",
             pins is not None and pins[0] > 0 and pins[9] < 0.1 * total and "not recognised" not in (line or ""), (line or "")[-230:])
-    # 47 next to the bot's puppets, for a look at them.
-    spot = numbers(g.status().get("shared", ""), r"partner at (-?[\d.]+) (-?[\d.]+) (-?[\d.]+)")
-    if spot:
-        g.command("goto {:.1f} {:.1f} {:.1f} {:.1f} {:.1f}".format(spot[0] + 4, spot[1] + 4, spot[2], spot[0], spot[1]))
-        time.sleep(3)
+    # (47 stays where it is: walked up to the bot's puppets, the host's game takes them back, as it
+    # should since 0.15.0's ranges, and there would be none left to check.)
     g.shot("pins-on")
     g.command("pins yaw 90")
     time.sleep(3)
@@ -656,6 +710,66 @@ def scenario_restart(g, r, ctx):
     r.check("no crash on restart", g.running() and not os.path.exists(g.cmd + ".crash"))
     r.check("the log has the restart", g.wait_log(r"together in the mission", 10, start) is not None)
     g.shot("after-restart")
+
+
+def scenario_pickup(g, r, ctx):
+    """A real pickup by our 47 (E pressed by an item): ZHMModSDK issue #362 says the game crashes on
+    every pickup on 3.300 with the mod loader in. In a mission (after npc)."""
+    if not g.status() or not g.status().get("inScene"):
+        r.check("pickup needs the npc scenario first", False)
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                    ("dwExtraInfo", ctypes.c_size_t)]
+
+    class INPUT(ctypes.Structure):
+        class _U(ctypes.Union):
+            _fields_ = [("ki", KEYBDINPUT), ("pad", ctypes.c_byte * 32)]
+        _anonymous_ = ("u",)
+        _fields_ = [("type", wintypes.DWORD), ("u", _U)]
+
+    def key(scan, down):
+        i = INPUT(type=1)
+        i.ki = KEYBDINPUT(0, scan, 0x0008 | (0 if down else 0x0002), 0, 0)
+        ctypes.windll.user32.SendInput(1, ctypes.byref(i), ctypes.sizeof(INPUT))
+
+    start = len(g.log())
+    picked = None
+    for attempt in range(3):
+        s0 = len(g.log())
+        # The nearest loose item laid on the floor in front of 47 (no walking to it: a spot by an
+        # item can be inside a wall or off the level).
+        g.command("pickup bring")
+        line = g.wait_log(r"pickup *\| ", 6, s0) or ""
+        m = re.search(r"pickup *\| (\d+) (.*) brought to", line)
+        if not m:
+            r.check("a loose item to pick up near 47", False, line[-150:])
+            return
+        item, name = m.group(1), m.group(2)
+        time.sleep(2.0)
+        g.shot(f"pickup-before-{attempt}")
+        # F (pick up, as the game's prompt shows): tapped, then held a moment (some items take a hold).
+        key(0x21, True); time.sleep(0.15); key(0x21, False)
+        time.sleep(1.0)
+        key(0x21, True); time.sleep(0.9); key(0x21, False)
+        time.sleep(2.5)
+        if not g.running():
+            break
+        s1 = len(g.log())
+        g.command(f"pickup check {item}")
+        held = g.wait_log(r"pickup *\| ", 6, s1) or ""
+        if "held by 47" in held:
+            picked = name
+            break
+    r.metrics["pickup"] = picked or "nothing picked up"
+    r.check("the game runs on after 47 picks an item up (SDK issue #362)", g.running() and not os.path.exists(g.cmd + ".crash"))
+    r.check("47 holds the item", picked is not None, picked)
+    g.shot("pickup-after")
+    time.sleep(3)
+    r.check("still running 3 s after the pickup", g.running())
 
 
 def scenario_extras(g, r, ctx):
@@ -953,7 +1067,7 @@ def scenario_installers(r, ctx):
         r.check(f"installers: Linux, game {version}: uninstall leaves only the game", out.returncode == 0 and left == ["HITMAN3.exe"], left[:5])
 
 
-GAME_SCENARIOS = {"extras": scenario_extras, "smoke": scenario_smoke, "npc": scenario_npc, "bodies": scenario_bodies, "bodyprobe": scenario_bodyprobe, "restart": scenario_restart}
+GAME_SCENARIOS = {"extras": scenario_extras, "smoke": scenario_smoke, "npc": scenario_npc, "bodies": scenario_bodies, "bodyprobe": scenario_bodyprobe, "restart": scenario_restart, "pickup": scenario_pickup}
 SCENARIOS = list(GAME_SCENARIOS) + ["netsim", "installers"]
 
 

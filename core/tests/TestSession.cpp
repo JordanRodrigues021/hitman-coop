@@ -418,7 +418,7 @@ TEST(Session_NpcOwnershipFollowsThePlayers) {
     // The client walks over to NPC 0: it changes hands.
     d.clientWorld.player.pos = FakeWorld::Center(0x1000);
     d.hostWorld.player.pos = FakeWorld::Center(0x1009);
-    d.Step(3.0);
+    d.Step(9.0); // past ownerHoldTime (8 s) from the first hand-over
     CHECK(d.hostWorld.puppets.count(0x1000) && !d.clientWorld.puppets.count(0x1000));
     CHECK(d.clientWorld.puppets.count(0x1009) && !d.hostWorld.puppets.count(0x1009));
 
@@ -447,7 +447,7 @@ TEST(Session_NpcsComeBackWhenThePlayersMeet) {
 
     // The client comes over and stands beside the host: the host runs every NPC again.
     d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
-    d.Step(3.0);
+    d.Step(9.0); // past ownerHoldTime (8 s)
     CHECK_MSG(d.hostWorld.puppets.empty(), "%zu puppets left on the host", d.hostWorld.puppets.size());
     CHECK(d.clientWorld.puppets.size() == d.clientWorld.npcs.size());
 }
@@ -488,7 +488,10 @@ static bool HasLogLine(const FakeWorld& w, const std::string& needle);
 // A puppet the game won't let us place (seen in game: one went 30 m off while placed every frame)
 // runs its own AI here a while, and is tried as a puppet again after.
 TEST(Session_PuppetThatWontStayPutRunsItsOwnAi) {
-    Duo d(44);
+    // The fake world's unplaceable NPC walks its own small circle (5-11 m): the drift limit for that.
+    SessionConfig s_Cfg;
+    s_Cfg.unfollowDrift = 3.f;
+    Duo d(44, s_Cfg, s_Cfg);
     d.HostLoads(c_Miami, 3);
     d.ClientLoads(c_Miami, 3, 0.f);
     d.hostWorld.player.pos = FakeWorld::Center(0x1000);
@@ -638,7 +641,7 @@ TEST(Session_NpcChasingTheClientGoesToTheClient) {
 
     // It calms down: with the players together, it goes back to the host.
     d.clientWorld.alerts.clear();
-    d.Step(5.0);
+    d.Step(9.0); // past ownerHoldTime (8 s)
     CHECK(!d.hostWorld.puppets.count(0x1001) && d.clientWorld.puppets.count(0x1001));
 }
 
@@ -1753,4 +1756,111 @@ TEST(Socket_TailscaleAddressIsFromTheAdapters) {
         REQUIRE(ResolveEndpoint(s_Address, kDefaultPort, e, err));
         CHECK((e.ip & 0xFFC00000u) == 0x64400000u);
     }
+}
+
+TEST(Socket_SteamFriendAddresses) {
+    Endpoint e;
+    std::string err;
+    CHECK(ResolveEndpoint("steam:12345678901234567", kDefaultPort, e, err) && e.IsSteam() && e.steamId == 12345678901234567ull && !e.IsRelay() && e.ip == 0);
+    CHECK(ResolveEndpoint(" steam:12345678901234567\r\n", kDefaultPort, e, err) && e.steamId == 12345678901234567ull);
+    CHECK(e.ToString() == "steam:12345678901234567");
+    CHECK(!ResolveEndpoint("steam:123", kDefaultPort, e, err) && err.find("Steam") != std::string::npos);
+    CHECK(!ResolveEndpoint("steam:1234567890123456x", kDefaultPort, e, err));
+    CHECK(Endpoint::Steam(5) != Endpoint::Relay(5));
+    CHECK(Endpoint::Steam(5) == Endpoint::Steam(5));
+}
+
+namespace {
+    // A transport that records what it was given and hands out one datagram from a set endpoint.
+    struct Recorder final : IDatagramSocket {
+        int* sent;
+        Endpoint from;
+        bool pending = true;
+        Recorder(int* p_Sent, Endpoint p_From) : sent(p_Sent), from(p_From) {}
+        bool SendTo(const Endpoint&, const uint8_t*, size_t) override { ++*sent; return true; }
+        int RecvFrom(Endpoint& p_From, uint8_t* p_Buffer, size_t) override {
+            if (!pending) return -1;
+            pending = false;
+            p_From = from;
+            p_Buffer[0] = 7;
+            return 1;
+        }
+    };
+}
+
+TEST(Socket_MultiSocketRoutesThreeTransports) {
+    int s_Udp = 0, s_Relay = 0, s_Steam = 0;
+    MultiSocket s_Socket(std::make_unique<Recorder>(&s_Udp, Endpoint { 0x7F000001, 47047, 0, 0 }),
+        std::make_unique<Recorder>(&s_Relay, Endpoint::Relay(1)), std::make_unique<Recorder>(&s_Steam, Endpoint::Steam(12345678901234567ull)));
+    const uint8_t s_Byte = 1;
+    CHECK(s_Socket.SendTo(Endpoint::Steam(9), &s_Byte, 1) && s_Steam == 1 && s_Udp == 0 && s_Relay == 0);
+    CHECK(s_Socket.SendTo(Endpoint::Relay(2), &s_Byte, 1) && s_Relay == 1);
+    CHECK(s_Socket.SendTo(Endpoint { 0x7F000001, 1, 0, 0 }, &s_Byte, 1) && s_Udp == 1);
+    // All three transports are read, none starved.
+    int s_Kinds = 0;
+    for (int i = 0; i < 6; ++i) {
+        Endpoint s_From;
+        uint8_t s_Buffer[4];
+        if (s_Socket.RecvFrom(s_From, s_Buffer, sizeof(s_Buffer)) == 1)
+            s_Kinds |= s_From.IsSteam() ? 4 : s_From.IsRelay() ? 2 : 1;
+    }
+    CHECK(s_Kinds == 7);
+    // Without a Steam transport, a Steam endpoint can't be sent to.
+    MultiSocket s_NoSteam(std::make_unique<Recorder>(&s_Udp, Endpoint {}), nullptr);
+    CHECK(!s_NoSteam.SendTo(Endpoint::Steam(9), &s_Byte, 1));
+}
+
+// The client walking round the host 10 m off: no NPC should change hands for it. With "whoever is
+// nearer" every NPC the line between them swept over changed hands as they moved (a live session
+// in Paris: puppets 1, 117, 24, 163, 212 from one ten seconds to the next).
+TEST(Session_NpcsDontChangeHandsAsTheClientCirclesTheHost) {
+    Duo d(41);
+    d.HostLoads(c_Miami, 15);
+    d.ClientLoads(c_Miami, 15, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1007);
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 10.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(3.0);
+
+    size_t s_Toggles = 0;
+    std::set<uint64_t> s_Before(d.hostWorld.puppets.begin(), d.hostWorld.puppets.end());
+
+    for (int i = 0; i < 80; ++i) {
+        const float s_A = static_cast<float>(i) * 0.15f;
+        d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 10.f * std::cos(s_A), 0.f, 10.f * std::sin(s_A) };
+        d.Step(0.5);
+        std::set<uint64_t> s_Now(d.hostWorld.puppets.begin(), d.hostWorld.puppets.end());
+        for (uint64_t id : s_Now) s_Toggles += s_Before.count(id) ? 0 : 1;
+        for (uint64_t id : s_Before) s_Toggles += s_Now.count(id) ? 0 : 1;
+        s_Before = s_Now;
+    }
+
+    CHECK_MSG(s_Toggles <= 2, "%zu hand-overs while the client circled 10 m off", s_Toggles);
+    CHECK_MSG(d.hostWorld.puppets.empty(), "%zu NPCs run by the client with the host right there", d.hostWorld.puppets.size());
+}
+
+// A puppet that only reads as dead in the client's game (nothing killed it there): the host's NPC,
+// alive and well, stays alive. With the game's Kill event it is a kill, and the host's dies too.
+TEST(Session_DeathIsToldOnlyByTheGameThatKilledIt) {
+    Duo d(52);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000);
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0);
+    REQUIRE(d.clientWorld.puppets.count(0x1001)); // the host runs it
+
+    d.clientWorld.noKillEvent.insert(0x1001);
+    d.clientWorld.npcs[0x1001].flags &= ~NpcFlag_Alive;
+    d.Step(5.0);
+    CHECK_MSG(d.hostWorld.npcs[0x1001].Alive(), "the host's NPC was killed for a puppet that only read as dead");
+    CHECK(HasLogLine(d.clientWorld, "1001 reads as dead here, but the partner's game runs it"));
+
+    // A real kill by the client's 47 (the game's Kill event): the host's dies too.
+    d.clientWorld.npcs[0x1002].flags &= ~NpcFlag_Alive;
+    d.Step(3.0);
+    CHECK_MSG(!d.hostWorld.npcs[0x1002].Alive(), "the client's kill didn't reach the host");
 }

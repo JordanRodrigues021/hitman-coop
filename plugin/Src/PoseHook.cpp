@@ -207,6 +207,8 @@ bool ReadablePose(const uint8_t* p_Out, PoseHook::Bone*& p_Bones, uint32_t& p_Co
     return p_Bones && p_Count > 0 && p_Count < 1024;
 }
 
+void CaptureTarget(const PoseHook::Bone* p_Bones, uint32_t p_Count, const void* p_World);
+
 void Update(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, uint64_t p_A5, uint64_t p_A6, uint64_t p_A7) {
     g_Original(p_This, p_In, p_Out, p_World, p_A5, p_A6, p_A7);
     g_Calls.fetch_add(1, std::memory_order_relaxed);
@@ -242,8 +244,10 @@ void Update(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, uint6
     if (!ReadablePose(p_Out, s_Bones, s_Count))
         return;
 
-    // Pinned and nothing else: its own animation, stood where the pin says. No shared state.
-    if (s_Source < 0 && s_Extra < 0 && s_Watched < 0) {
+    // Pinned and nothing else: its own animation, stood where the pin says. No shared state. Only a
+    // pinned animator: the partner's stand-in (the target, never pinned) came here too in 0.14.0 and
+    // left before the partner's pose was written, so the partner glided about in one standing pose.
+    if (s_Pinned && !s_IsTarget && s_Source < 0 && s_Extra < 0 && s_Watched < 0) {
         ApplyPin(s_Bones[0], s_Pin, p_World);
         return;
     }
@@ -286,8 +290,10 @@ void Update(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, uint6
         g_TargetCount = s_Count;
         g_TargetNative.assign(s_Bones, s_Bones + s_Count);
 
-        if (!g_HasTargetPose)
+        if (!g_HasTargetPose) {
+            CaptureTarget(s_Bones, s_Count, p_World);
             return;
+        }
 
         const uint32_t s_Copy = g_TargetMap.empty() ? std::min<uint32_t>(s_Count, static_cast<uint32_t>(g_TargetPose.size()))
                                                     : std::min<uint32_t>(s_Count, static_cast<uint32_t>(g_TargetMap.size()));
@@ -308,7 +314,36 @@ void Update(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, uint6
             if (g_AllPositions || i < 2)
                 std::memcpy(s_Bones[i].pos, s_Source.pos, sizeof(s_Bones[i].pos));
         }
+
+        CaptureTarget(s_Bones, s_Count, p_World);
     }
+}
+
+// The stand-in's final pose and world matrix, kept for TargetWorldPose (under g_Mutex).
+std::vector<PoseHook::Bone> g_TargetFinal;
+float g_TargetRows[4][3] {};
+bool g_TargetRowsOk = false;
+
+void CaptureTarget(const PoseHook::Bone* p_Bones, uint32_t p_Count, const void* p_World) {
+    g_TargetFinal.assign(p_Bones, p_Bones + p_Count);
+    float s_Raw[16];
+    g_TargetRowsOk = false;
+
+    if (!p_World || !PeekWorld(p_World, s_Raw))
+        return;
+
+    int s_Layout = g_PinLayout.load(std::memory_order_relaxed);
+
+    if (!s_Layout)
+        s_Layout = std::fabs(s_Raw[3]) < 0.01f && std::fabs(s_Raw[7]) < 0.01f && std::fabs(s_Raw[11]) < 0.01f ? 1 : 2;
+
+    const int s_Stride = s_Layout == 1 ? 4 : 3;
+
+    for (int i = 0; i < 4; ++i)
+        for (int k = 0; k < 3; ++k)
+            g_TargetRows[i][k] = s_Raw[i * s_Stride + k];
+
+    g_TargetRowsOk = Rigid(g_TargetRows);
 }
 
 bool Patch(void** p_Slot, void* p_Value) {
@@ -563,4 +598,15 @@ uint32_t PoseHook::NativePoseOf(void* p_Animator, std::vector<Bone>& p_Out) {
     }
 
     return 0;
+}
+
+bool PoseHook::TargetWorldPose(std::vector<Bone>& p_Bones, float p_Rows[4][3]) {
+    std::lock_guard s_Lock(g_Mutex);
+
+    if (g_TargetFinal.empty() || !g_TargetRowsOk)
+        return false;
+
+    p_Bones = g_TargetFinal;
+    std::memcpy(p_Rows, g_TargetRows, sizeof(g_TargetRows));
+    return true;
 }

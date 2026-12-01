@@ -99,6 +99,7 @@ private:
     std::string m_ClearedMission; // the mission a full clear left, until the next scene
     bool m_RestartTold = false;   // this restart was seen by its event, before the clear
     DECLARE_PLUGIN_DETOUR(HitmanCoop, bool, OnActorHit, IBaseCharacter* th, const SHitInfo& p_HitInfo);
+    DECLARE_PLUGIN_DETOUR(HitmanCoop, bool, OnFireProjectiles, ZHM5ItemWeapon* th, bool p_MayStartSound);
     DECLARE_PLUGIN_DETOUR(HitmanCoop, void, OnActorSetOutfit, ZActor* th, TEntityRef<ZGlobalOutfitKit> p_Outfit, int32_t p_Charset,
         int32_t p_Variation, bool p_Nude);
     // The stand-in's alert level (its own, per NPC) is held at ambient: it never gets agitated,
@@ -280,6 +281,11 @@ private:
     void DrawToasts();
     void DrawWindow(const coop::SessionStatus& p_Status, bool p_InMission, const std::optional<coop::RelayState>& p_Relay);
     void DrawHeader(const coop::SessionStatus& p_Status, bool p_InMission);
+    void StatusLine(const coop::SessionStatus& p_Status, bool p_InMission, ImVec4& p_Colour, std::string& p_Text) const;
+    void DrawSteamFriends(bool p_Hosting);
+    void DrawJoinBox();
+    // The window key's name for messages ("F2").
+    static std::string WindowKey();
     void DrawPlayTab(const coop::SessionStatus& p_Status, bool p_InMission, const std::optional<coop::RelayState>& p_Relay);
     void DrawChatTab(const coop::SessionStatus& p_Status);
     void DrawMissionTab(const coop::SessionStatus& p_Status);
@@ -321,6 +327,16 @@ private:
     float m_HudBottom = 0.f;          // render thread: where the HUD ended this frame
     std::deque<float> m_PingHistory;  // render thread
     double m_PingSampleAt = 0.0;
+    // Co-op through Steam (SteamLink): when it was last tried (until Steam is signed in).
+    double m_SteamTriedAt = -100.0;
+    bool m_SteamTold = false;
+    // The CO-OP window: the page shown (Play, Chat, Mission, Settings, Controls, About), a Steam
+    // invite waiting for hosting to start, and the join box to focus.
+    int m_Page = 0;
+    uint64_t m_PendingInvite = 0;
+    bool m_PendingOverlayInvite = false;
+    bool m_FocusJoin = false;
+    uint64_t m_ScratchId = 0;
     std::atomic<float> m_ViewWidth { 0.f };
     std::atomic<float> m_ViewHeight { 0.f };
     std::atomic<bool> m_WantText { false };
@@ -417,6 +433,14 @@ private:
     // Display toggles asked for by hotkeys (the UI owns those settings).
     std::atomic<bool> m_ToggleHudAsked { false };
     std::atomic<bool> m_ToggleRadarAsked { false };
+    // The CO-OP window's own key (F2): opened with the mouse, without the mod loader's menu.
+    std::atomic<bool> m_OpenWindowAsked { false };
+    bool m_WindowTookFocus = false;
+    // The partner's silhouette in Instinct ([partner] instinct_silhouette), and when Instinct came on.
+    bool m_ShowSilhouette = true;
+    double m_ChatLastShown = -1.0;
+    std::vector<uint64_t> m_PlayedWith; // Steam friends played co-op with, most recent first // the last chat line scrolled to (by its time)
+    double m_InstinctSince = -1.0;
     std::atomic<bool> m_HideOverlay { false };
     std::atomic<bool> m_HotkeysSetting { true };
     std::atomic<bool> m_WaitForPartnerSetting { true };

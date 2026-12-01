@@ -58,6 +58,9 @@ public:
     virtual void ListNpcs(std::vector<NpcState>& p_Out) const = 0;
     virtual void SetNpcTransform(uint64_t p_Id, const Transform& p_Xf) = 0;
     virtual void KillNpc(uint64_t p_Id) = 0;
+    // The game itself said the NPC was killed here, a moment ago (its Kill event). A world that
+    // can't tell says yes.
+    virtual bool KilledHere(uint64_t p_Id) const { (void)p_Id; return true; }
 
     // Shared NPCs. A puppet is an NPC the partner's game runs: its AI is off here and it is
     // placed and posed from their stream; released, its AI runs here again (we own it now).
@@ -100,7 +103,7 @@ public:
 
 struct SessionConfig {
     std::string playerName = "Agent";
-    std::string modVersion = "0.14.0";
+    std::string modVersion = "0.15.0";
     std::string gameVersion = "unknown";
 
     double connectTimeout = 10.0;
@@ -113,7 +116,34 @@ struct SessionConfig {
     // every change wakes an AI whose orders are as old as the hand-over (4 m and no wait had NPCs
     // between the players flip back and forth, sliding and walking through walls on resuming).
     float ownerHysteresis = 8.f;
-    double ownerHoldTime = 5.0;
+    double ownerHoldTime = 8.0;
+    // Who runs an NPC by where the players stand (the host leads): within ownerHostKeepRange of the
+    // host's 47 it is the host's. The client runs those within ownerClaimRange of its own 47 that
+    // aren't, and gives them back beyond ownerReleaseRange or once the host comes within
+    // ownerHostTakeRange. "Whoever is nearer" (any distance) had every NPC a line between the two
+    // players swept over change hands as they moved: puppets went 1, 117, 24, 163, 212 from one ten
+    // seconds to the next in Paris, each change restarting an NPC's routine (seen in a live session's log).
+    float ownerHostKeepRange = 40.f;
+    float ownerClaimRange = 25.f;
+    float ownerReleaseRange = 36.f;
+    float ownerHostTakeRange = 32.f;
+    // A puppet this far from where it was put, three checks running, runs its own AI for
+    // unfollowTime, doubling each time it happens again up to unfollowTimeMax. 3 m let go 41 of a
+    // session's 64 puppets for being 4 to 5 m off, though the pose pins draw a puppet where the
+    // partner has it whatever its body does; let go for good after 20 s, 70 times (seen in live sessions).
+    float unfollowDrift = 10.f;
+    // A death is told once the NPC has read as dead this long (a knock-out reads as dead at first,
+    // until the game's Pacify event comes: told as a death, the partner's game killed it), or
+    // deathConfirmDown for one already known knocked out or dead at first sight. It is a game's to
+    // tell only when that game runs the NPC, or the game itself said it was killed there (its Kill
+    // event); otherwise it waits killEvidenceWait for that event and tells nothing: a puppet that
+    // reads as dead for a moment is this game's mistake, and "the target randomly got eliminated"
+    // in the game where it was fine.
+    double deathConfirm = 0.25;
+    double deathConfirmDown = 1.0;
+    double killEvidenceWait = 3.0;
+    double unfollowTime = 20.0;
+    double unfollowTimeMax = 160.0;
     // An NPC at this alert level or above stays with the game that runs it (2: agitated, so
     // anything but calm): its search or fight is in that game's AI only, and handed over
     // mid-search it stood where it was with the other game's AI knowing nothing (was 4: alerted).
@@ -490,6 +520,10 @@ private:
     std::unordered_map<uint64_t, NpcState> m_HostNpcs;      // client: latest host state
     std::unordered_set<uint64_t> m_HostDead;                // client: deaths announced by the host
     std::unordered_map<uint64_t, bool> m_ClientNpcAlive;    // client: last seen local alive state
+    std::unordered_map<uint64_t, double> m_DeadSince;      // NPCs reading as dead here, not told yet: since when
+    // Whether this game may tell the partner an NPC died (see deathConfirm); false = not yet.
+    // p_Decided is set when it is settled either way.
+    bool MayTellDeath(uint64_t p_Id, bool p_FirstSight, double p_Now, uint8_t p_Ours, bool& p_Decided);
     std::unordered_set<uint64_t> m_KillRequested;           // client: kill requests already sent
     std::unordered_set<uint64_t> m_KillApplied;             // client: host deaths already applied locally
 
@@ -526,6 +560,7 @@ private:
     // Puppets that don't stay where they're put (the game moves them itself: a scripted walk, a
     // ladder, a vehicle): their own AI runs until then, so at least their legs match their path.
     std::unordered_map<uint64_t, double> m_UnfollowingUntil;
+    std::unordered_map<uint64_t, int> m_UnfollowCount; // times each was let go (the next time doubles)
     Transform m_RemoteAvatarLast;
     bool m_HaveRemoteAvatar = false;
     double m_NextOwnerCheck = 0.0;

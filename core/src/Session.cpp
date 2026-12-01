@@ -96,7 +96,7 @@ void Session::Join(std::unique_ptr<IDatagramSocket> p_Socket, const Endpoint& p_
     m_LocalReadyEpoch = 0;
     m_LocalInScene = m_World.IsInScene();
 
-    Log(LogLevel::Info, "net", "joining %s %s (mod %s, protocol %u, game %s)", p_Host.IsRelay() ? "through the co-op server," : "directly,",
+    Log(LogLevel::Info, "net", "joining %s %s (mod %s, protocol %u, game %s)", p_Host.IsSteam() ? "through Steam," : p_Host.IsRelay() ? "through the co-op server," : "directly,",
         p_Host.ToString().c_str(), m_Config.modVersion.c_str(), kProtocolVersion, m_Config.gameVersion.c_str());
 
     MsgHello s_Hello;
@@ -185,6 +185,7 @@ void Session::ResetSceneState() {
     m_RemotePose.Clear();
     ResetVictim();
     m_HostNpcAlive.clear();
+    m_DeadSince.clear();
     m_HostNpcs.clear();
     m_HostDead.clear();
     m_ClientNpcAlive.clear();
@@ -456,7 +457,9 @@ void Session::Tick(double p_Now, float p_Dt) {
 
     if (m_Role == SessionRole::Client && m_State == SessionState::Connecting &&
         p_Now - m_ConnectStart > m_Config.connectTimeout) {
-        if (m_Conn && m_Conn->Remote().IsRelay())
+        if (m_Conn && m_Conn->Remote().IsSteam())
+            Fail("No answer from your friend through Steam. Check that their game is still hosting, and that they have this HITMAN Co-op version too.");
+        else if (m_Conn && m_Conn->Remote().IsRelay())
             Fail("No answer from the host through the co-op server. Check the join code, and that the host's game is still hosting.");
         else
             Fail("No answer from the host. Check the address, and that the host forwarded UDP port " +
@@ -1357,24 +1360,54 @@ const std::vector<NpcState>& Session::Npcs() {
 // goes down too. Either game announces it; the other only applies it.
 static bool KnockedOut(const NpcState& p_Npc) { return p_Npc.Alive() && (p_Npc.flags & NpcFlag_Pacified) != 0; }
 
+bool Session::MayTellDeath(uint64_t p_Id, bool p_FirstSight, double p_Now, uint8_t p_Ours, bool& p_Decided) {
+    p_Decided = false;
+    const double s_Since = m_DeadSince.try_emplace(p_Id, p_Now).first->second;
+    const double s_Confirm = p_FirstSight || m_KnownDown.count(p_Id) ? m_Config.deathConfirmDown : m_Config.deathConfirm;
+
+    if (p_Now - s_Since < s_Confirm)
+        return false;
+
+    const bool s_Ours = OwnerOf(p_Id) == p_Ours;
+
+    if (s_Ours || m_World.KilledHere(p_Id)) {
+        p_Decided = true;
+        m_DeadSince.erase(p_Id);
+        return true;
+    }
+
+    if (p_Now - s_Since > m_Config.killEvidenceWait) {
+        p_Decided = true;
+        m_DeadSince.erase(p_Id);
+        Log(LogLevel::Info, "npc", "%016llx reads as dead here, but the partner's game runs it and nothing killed it here: not told, their game decides",
+            static_cast<unsigned long long>(p_Id));
+    }
+
+    return false;
+}
+
 void Session::UpdateNpcsHost(double p_Now) {
     if (!IsSynced())
         return;
 
-    (void)p_Now;
-
     for (const auto& s_Npc : Npcs()) {
         const bool s_Alive = s_Npc.Alive();
-        auto [s_It, s_Inserted] = m_HostNpcAlive.try_emplace(s_Npc.id, s_Alive);
+        // Alive until a death is told (or settled as not ours to tell); one dead at first sight too.
+        auto [s_It, s_Inserted] = m_HostNpcAlive.try_emplace(s_Npc.id, true);
 
-        if (!s_Inserted && s_It->second && !s_Alive)
-            m_Conn->SendReliable(MsgType::NpcDied, Encode(MsgNpcDied { m_Epoch, s_Npc.id }));
+        if (s_Alive) {
+            s_It->second = true;
+            m_DeadSince.erase(s_Npc.id);
+        }
+        else if (s_It->second) {
+            bool s_Decided = false;
 
-        // An NPC that was already dead when we first saw it still needs announcing.
-        if (s_Inserted && !s_Alive)
-            m_Conn->SendReliable(MsgType::NpcDied, Encode(MsgNpcDied { m_Epoch, s_Npc.id }));
+            if (MayTellDeath(s_Npc.id, s_Inserted, p_Now, NpcOwner_Host, s_Decided))
+                m_Conn->SendReliable(MsgType::NpcDied, Encode(MsgNpcDied { m_Epoch, s_Npc.id }));
 
-        s_It->second = s_Alive;
+            if (s_Decided)
+                s_It->second = false;
+        }
 
         if (KnockedOut(s_Npc) && m_KnownDown.insert(s_Npc.id).second)
             m_Conn->SendReliable(MsgType::NpcKnockedOut, Encode(MsgNpcDied { m_Epoch, s_Npc.id }));
@@ -1398,11 +1431,21 @@ void Session::UpdateNpcsClient(float p_Dt) {
         else {
             const auto s_Prev = m_ClientNpcAlive.find(s_Npc.id);
 
-            // We killed it locally: ask the host, who owns NPCs, to make it official.
-            if (s_Prev != m_ClientNpcAlive.end() && s_Prev->second && !s_Alive &&
-                m_KillRequested.insert(s_Npc.id).second)
-                m_Conn->SendReliable(MsgType::NpcKillRequest, Encode(MsgNpcDied { m_Epoch, s_Npc.id }));
+            // Killed here: ask the host, who owns NPCs, to make it official (once it is ours to
+            // tell: see MayTellDeath).
+            if (s_Prev != m_ClientNpcAlive.end() && s_Prev->second && !s_Alive) {
+                bool s_Decided = false;
+
+                if (MayTellDeath(s_Npc.id, false, m_TickNow, NpcOwner_Client, s_Decided) && m_KillRequested.insert(s_Npc.id).second)
+                    m_Conn->SendReliable(MsgType::NpcKillRequest, Encode(MsgNpcDied { m_Epoch, s_Npc.id }));
+
+                if (!s_Decided)
+                    continue; // still alive to us until settled
+            }
         }
+
+        if (s_Alive)
+            m_DeadSince.erase(s_Npc.id);
 
         m_ClientNpcAlive[s_Npc.id] = s_Alive;
 
@@ -1554,6 +1597,7 @@ void Session::ReleasePuppets() {
     m_Puppeted.clear();
     m_Puppets.clear();
     m_UnfollowingUntil.clear();
+    m_UnfollowCount.clear();
     m_NpcOwner.clear();
     m_OwnerChangedAt.clear();
     m_ClientChasedUntil.clear();
@@ -1618,9 +1662,14 @@ void Session::UpdateSharedNpcs(double p_Now) {
                 const float s_ToClient = Distance(m_RemoteAvatarLast.pos, s_Npc.xf.pos);
                 const uint8_t s_Owner = OwnerOf(s_Npc.id);
 
-                if (s_Owner == NpcOwner_Host && s_ToClient + m_Config.ownerHysteresis < s_ToHost)
+                // The host leads (see ownerHostKeepRange): the client only runs what is near its own
+                // 47 and away from the host's, and nearer the client by a margin.
+                const bool s_HostKeeps = s_ToHost <= m_Config.ownerHostKeepRange;
+
+                if (s_Owner == NpcOwner_Host && !s_HostKeeps && s_ToClient <= m_Config.ownerClaimRange &&
+                    s_ToClient + m_Config.ownerHysteresis < s_ToHost)
                     s_Changes.push_back({ s_Npc.id, NpcOwner_Client });
-                else if (s_Owner == NpcOwner_Client && s_ToHost < s_ToClient + m_Config.ownerHysteresis * 0.5f)
+                else if (s_Owner == NpcOwner_Client && (s_ToClient > m_Config.ownerReleaseRange || s_ToHost <= m_Config.ownerHostTakeRange))
                     s_Changes.push_back({ s_Npc.id, NpcOwner_Host });
             }
 
@@ -1633,8 +1682,12 @@ void Session::UpdateSharedNpcs(double p_Now) {
                     s_Nearest = std::min(s_Nearest, Distance(m_RemoteAvatarLast.pos, s_Npc.xf.pos));
                     s_Alert += s_Npc.tension >= 4 ? 1 : 0;
 
-                    // A calm NPC some way from our player (where a partner would take it over).
-                    if (const float s_D = Distance(s_Local.pos, s_Npc.xf.pos); s_Npc.Alive() && s_Npc.tension < 4 && s_D > 15.f && std::abs(s_D - 25.f) < std::abs(s_SpotFrom - 25.f)) {
+                    // A calm NPC some way from our player, past ownerHostKeepRange (where a partner
+                    // standing there would take it and those around it over): for the in-game test.
+                    const float s_Want = m_Config.ownerHostKeepRange + 15.f;
+
+                    if (const float s_D = Distance(s_Local.pos, s_Npc.xf.pos); s_Npc.Alive() && s_Npc.tension < 4 && s_D > m_Config.ownerHostKeepRange + 5.f &&
+                        std::abs(s_D - s_Want) < std::abs(s_SpotFrom - s_Want)) {
                         s_Spot = s_Npc.xf.pos;
                         s_SpotFrom = s_D;
                     }
@@ -2058,14 +2111,16 @@ void Session::MeasurePuppetDrift() {
 
         // Far from where it was put, check after check (seen in game: one went 30 m off while
         // placed every frame, then came back): the game moves it itself. Its own AI runs a while.
-        s_It->second.offPlace = s_Drift > 3.f ? s_It->second.offPlace + 1 : 0;
+        s_It->second.offPlace = s_Drift > m_Config.unfollowDrift ? s_It->second.offPlace + 1 : 0;
 
         if (s_It->second.offPlace >= 3) {
-            m_UnfollowingUntil[s_Npc.id] = m_TickNow + 20.0;
+            const int s_Times = m_UnfollowCount[s_Npc.id]++;
+            const double s_For = std::min(m_Config.unfollowTimeMax, m_Config.unfollowTime * static_cast<double>(1u << std::min(s_Times, 8)));
+            m_UnfollowingUntil[s_Npc.id] = m_TickNow + s_For;
             s_It->second.offPlace = 0;
             ++m_LogCount.unfollowing;
-            Log(LogLevel::Info, "npc", "%016llx doesn't stay where it is put (%.1f m off): its own AI runs it here for 20 s",
-                static_cast<unsigned long long>(s_Npc.id), s_Drift);
+            Log(LogLevel::Info, "npc", "%016llx doesn't stay where it is put (%.1f m off): its own AI runs it here for %.0f s",
+                static_cast<unsigned long long>(s_Npc.id), s_Drift, s_For);
         }
     }
 }
@@ -2136,13 +2191,13 @@ void Session::LogStats(double p_Now) {
         }
 
     Log(LogLevel::Info, "stats",
-        "%s | link rtt %.0f ms (best %.0f), loss %.1f%%, jitter %.0f ms, out %.0f kbps, in %.0f kbps, %zu unacked, %llu held a frame, %llu dropped, %llu came late%s"
+        "%s | link rtt %.0f ms (best %.0f), ping %.0f ms, loss %.1f%%, jitter %.0f ms, out %.0f kbps, in %.0f kbps, %zu unacked, %llu held a frame, %llu dropped, %llu came late%s"
         " | npcs %zu listed, %zu ours, %zu puppets, %zu theirs without data"
         " | sent %.1f snapshots/s (%.0f npcs/s), %.1f poses/s (%.1f whole, %.0f bones each), %zu posed"
         " | got %.1f snapshots/s (%.0f npcs/s), %.1f poses/s, %u waiting for a whole one, %zu puppets posed"
         " | %u changed hands, puppets +%u -%u (%u for no data, %u didn't stay put, %u hit by our 47) | puppet drift avg %.2f m, max %.2f m"
         " | playback delay npcs %.0f ms, partner %.0f ms",
-        IsSynced() ? "together" : "connected, not together", s_Stats.rttMs, m_MinRtt < 1e8 ? m_MinRtt : 0.0, s_Stats.lossPercent,
+        IsSynced() ? "together" : "connected, not together", s_Stats.rttMs, m_MinRtt < 1e8 ? m_MinRtt : 0.0, s_Stats.pingMs, s_Stats.lossPercent,
         s_Stats.jitterMs, s_OutKbps, s_InKbps, s_Stats.reliablePending, static_cast<unsigned long long>(s_Stats.unreliableDeferred),
         static_cast<unsigned long long>(s_Stats.unreliableDropped), static_cast<unsigned long long>(s_Stats.unreliableLate),
         m_Congested ? ", struggling" : "",

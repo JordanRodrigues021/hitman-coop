@@ -19,9 +19,25 @@ out a target at the same moment.
 
 It's free, it's open source, and I keep updating it.
 
+## 0.15.0: made for game 3.300, with Steam invites
+
+**[Download 0.15.0](../../releases/latest)**. Both players need it (it doesn't connect to 0.14.0). If
+you have 0.14.0, it updates itself the next time you start the game, even on game 3.300.
+
+- **Play with a Steam friend, no codes or VPN.** Host, then invite a friend from the Play page or
+  from Steam itself (Shift+Tab, right-click a friend, Invite to Game). "Join Game" in the Steam
+  friends list works too. The game's traffic goes through Steam, directly or through Valve's relays.
+- **Your partner glows purple in the game's own Instinct**, the way targets glow red: through walls,
+  at any distance, only while Instinct is on.
+- **A new CO-OP window on F2**, in the game's style, usable in missions and in the game's menus.
+- **Fixes:** co-op on game 3.300 and its Restart Mission crash, the partner stuck in one pose, guards
+  stuck alerted, targets dying at random, NPCs jumping between the two games, no partner in Hawke's
+  Bay, a ping shown up to double the real one, partner gunshots NPCs couldn't hear, and more. The
+  full list is in the [changelog](CHANGELOG.md).
+
 ## 0.14.0: the milestone
 
-**[Download 0.14.0](../../releases/latest)**. Both players need it (it doesn't connect to 0.13.x).
+Both players needed 0.14.0 (it didn't connect to 0.13.x).
 If you have 0.13.2 it updates itself the next time you start the game.
 
 This is the biggest update so far. It has everything from the six 0.13.9x betas (a new setup that
@@ -185,14 +201,14 @@ On Linux or the Steam Deck, extract `HitmanCoop-<version>-linux.tar.gz` and run
 ## How to play together
 
 1. Both of you start a mission at the same location.
-2. The host presses `~`, opens CO-OP and clicks HOST. They get a join code (it's copied for them)
-   or they can give their IP address.
-3. The friend presses `~`, opens CO-OP, types the code under "Join a friend" and clicks JOIN. They
-   get taken into the host's mission.
+2. The host presses `F2` (the CO-OP window) and clicks HOST.
+3. Steam friends: the host clicks Invite next to the friend's name (or invites them from Steam with
+   Shift+Tab), and the friend takes the invite. Otherwise the host gives a join code (it's copied for
+   them) or an address, and the friend presses `F2`, types it under "Join a friend" and clicks JOIN.
 4. Once the HUD says you're in the mission together, you're good.
 
-The CO-OP window has tabs for Play, Chat, Mission (stats, your co-op record, notification history),
-Settings, Hotkeys and About (help and the "Copy diagnostics" button for bug reports).
+The CO-OP window has pages for Play, Chat, Mission (stats, your co-op record, notification history),
+Settings, Controls and About (help and the bug report button).
 
 ## Playing over the internet
 
@@ -248,6 +264,7 @@ Then you both put `your.server.address:47100` as the co-op server in Settings.
 
 | What | Key |
 | --- | --- |
+| Open or close the CO-OP window | F2 |
 | Mark what you're aiming at (twice fast for danger, again to remove) | Middle mouse |
 | Quick messages 1-8 | Num 1 to Num 8 |
 | Regroup | Num 0 |
@@ -257,10 +274,10 @@ Then you both put `your.server.address:47100` as the co-op server in Settings.
 | OK / wait / help | Num / , Num * , Num - |
 | Come to me, look here, hide HUD or radar, screenshot mode | not set |
 
-Num Lock has to be on. You can change any of them in the Hotkeys tab: click Change and press a key
+Num Lock has to be on. You can change any of them on the Controls page: click Change and press a key
 (hold Ctrl, Shift or Alt for a combo). If a key is used twice it shows up red.
 
-Everything else is in the Settings tab and gets saved to `Retail\mods\HitmanCoop.ini`.
+Everything else is on the Settings page and gets saved to `Retail\mods\HitmanCoop.ini`.
 
 ## If something goes wrong
 

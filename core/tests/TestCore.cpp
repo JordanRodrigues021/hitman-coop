@@ -600,6 +600,37 @@ TEST(Connection_MeasuresRtt) {
     CHECK_MSG(s_Rtt > 95.0 && s_Rtt < 140.0, "rtt %.1f ms", s_Rtt);
 }
 
+// The partner sends (and so acks) only every 100 ms, as a quiet client does: the ping players see
+// stays the link's own round trip, the playback estimate covers the ack wait too ("double ping").
+TEST(Connection_PingIsTheLinkNotTheAckWait) {
+    ConnectionPair p(5, 0, 0);
+    p.net->config = { 0.03, 0.03, 0.0, 0.0, false };
+    int s_Tick = 0;
+
+    for (double t = 0.0; t < 6.0; t += 1.0 / 60.0, ++s_Tick) {
+        p.net->SetTime(t);
+        ConnectionPair::Pump(*p.sa, p.a, t, p.inboxA);
+        ByteWriter u;
+        u.U32(static_cast<uint32_t>(s_Tick));
+        p.a.SendUnreliable(MsgType::AvatarState, u.Data());
+        std::vector<std::vector<uint8_t>> s_Out;
+        p.a.Flush(t, s_Out);
+        for (auto& d : s_Out) p.sa->SendTo({ 2, 2 }, d.data(), d.size());
+
+        // B takes in and answers only every sixth tick.
+        if (s_Tick % 6 == 0) {
+            ConnectionPair::Pump(*p.sb, p.b, t, p.inboxB);
+            s_Out.clear();
+            p.b.Flush(t, s_Out);
+            for (auto& d : s_Out) p.sb->SendTo({ 1, 1 }, d.data(), d.size());
+        }
+    }
+
+    const auto s_Stats = p.a.Stats();
+    CHECK_MSG(s_Stats.pingMs > 55.0 && s_Stats.pingMs < 95.0, "ping %.1f ms (link 60 ms)", s_Stats.pingMs);
+    CHECK_MSG(s_Stats.rttMs > s_Stats.pingMs + 15.0, "rtt %.1f ms should cover the ack wait over ping %.1f", s_Stats.rttMs, s_Stats.pingMs);
+}
+
 TEST(Connection_RejectsOversizedMessages) {
     Connection c({ 1, 1 });
     CHECK(!c.SendReliable(MsgType::MissionEvent, std::vector<uint8_t>(kMaxMessageSize + 1)));

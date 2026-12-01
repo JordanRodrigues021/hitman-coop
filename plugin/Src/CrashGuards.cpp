@@ -32,6 +32,10 @@ namespace {
         const char* pattern;
         size_t length; // bytes replaced (whole instructions)
         Kind kind;
+        // Another build's code for the same place (its compiler laid the start out differently),
+        // tried when the first doesn't match, with its own length.
+        const char* altPattern = nullptr;
+        size_t altLength = 0;
         uintptr_t at = 0;
         std::vector<uint8_t> original; // what was there, and what Uninstall puts back
         bool applied = false;
@@ -41,7 +45,11 @@ namespace {
         // push rbx; sub rsp,20h; mov rbx,rcx; mov rcx,[rcx+<anim>] (3.280.0: +0x177ac0)
         { "restart guard 1", "40 53 48 83 EC 20 48 8B D9 48 8B 89 ?? ?? 00 00 48 8B 49 ?? E8 ?? ?? ?? ?? 80 A3 ?? ?? 00 00", 16, Kind::Return },
         // push rbx; push rsi; push rdi; sub rsp,..; mov rdi,rcx (+0x1689b0)
-        { "restart guard 2", "40 53 56 57 48 81 EC ?? ?? 00 00 48 8B F9 E8 ?? ?? ?? ?? 8B 87 ?? ?? 00 00 48 8D 1D", 14, Kind::Return },
+        // 3.300.0 (+0x14c1c0): push rbx; push rsi; push rdi; sub rsp,..; xor esi,esi; mov ebx,edx;
+        // cmp dword ptr [rcx+<runtime id>],-1; mov rdi,rcx. Unguarded there, a restart crashed in it
+        // reading the torn-down stand-in's animated actor (+0x14c859, [rbx+0xd8], rbx = 0).
+        { "restart guard 2", "40 53 56 57 48 81 EC ?? ?? 00 00 48 8B F9 E8 ?? ?? ?? ?? 8B 87 ?? ?? 00 00 48 8D 1D", 14, Kind::Return,
+          "40 53 56 57 48 81 EC ?? ?? 00 00 33 F6 8B DA 83 B9 ?? ?? 00 00 FF 48 8B F9", 15 },
         // mov rcx,[rdi+<anim>]; mov dl,1; mov rcx,[rcx+..]; call .. (+0x16acb9)
         { "restart guard 3", "48 8B 8F ?? ?? 00 00 B2 01 48 8B 49 ?? E8 ?? ?? ?? ?? 8B 97 ?? ?? 00 00 48 8D 0D", 18, Kind::SkipCall },
         // In Speak (ZActor's ICharacterSpeakController vtable slot 6, the only caller of the
@@ -561,7 +569,14 @@ int CrashGuards::Install() {
             continue;
 
         // Each on its own: a place a build doesn't have (or has twice) leaves only that one out.
-        const uintptr_t s_At = FindUnique(s_Patch.pattern, s_From, s_To);
+        uintptr_t s_At = FindUnique(s_Patch.pattern, s_From, s_To);
+
+        if (!s_At && s_Patch.altPattern) {
+            s_At = FindUnique(s_Patch.altPattern, s_From, s_To);
+
+            if (s_At)
+                s_Patch.length = s_Patch.altLength;
+        }
 
         if (!s_At)
             continue;

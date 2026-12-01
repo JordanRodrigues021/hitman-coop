@@ -15,6 +15,9 @@
 namespace coop {
 
 std::string Endpoint::ToString() const {
+    if (IsSteam())
+        return "steam:" + std::to_string(steamId);
+
     if (IsRelay())
         return "relay peer " + std::to_string(relayPeer);
 
@@ -135,6 +138,21 @@ bool ResolveEndpoint(const std::string& p_Address, uint16_t p_DefaultPort, Endpo
 
     while (!s_Address.empty() && s_Space(s_Address.back()))
         s_Address.pop_back();
+
+    // A Steam friend: "steam:<SteamID64>" (an individual account's id has 17 digits).
+    if (s_Address.rfind("steam:", 0) == 0) {
+        const std::string s_Digits = s_Address.substr(6);
+        char* s_End = nullptr;
+        const unsigned long long s_Id = std::strtoull(s_Digits.c_str(), &s_End, 10);
+
+        if (s_Digits.size() < 15 || s_Digits.size() > 20 || *s_End != 0 || !s_Id) {
+            p_Error = "Not a Steam friend's id: " + s_Digits;
+            return false;
+        }
+
+        p_Out = Endpoint::Steam(s_Id);
+        return true;
+    }
 
     // Co-op is IPv4 only: an IPv6 address said so, instead of failing as a "port".
     if (std::count(s_Address.begin(), s_Address.end(), ':') > 1) {

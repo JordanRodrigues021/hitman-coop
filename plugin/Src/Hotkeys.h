@@ -38,6 +38,7 @@ namespace Hotkeys {
         ToggleHud,
         ToggleRadar,
         HideOverlay,
+        OpenWindow,
         Count,
     };
 

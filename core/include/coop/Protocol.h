@@ -15,7 +15,9 @@ namespace coop {
 // 10: player status (alerts, menus, mission stats), mark kinds, what a loading partner loads.
 // 11: the host's mod version in Welcome, a player's colour and "away" in their status.
 // 16: NPC poses carry only the bones that changed (MsgNpcPose); item and body rest places.
-constexpr uint32_t kProtocolVersion = 18;
+// 19: 0.15.0 (Steam addresses, NPC ownership ranges, deaths told by the game that killed): 0.14.0 can't
+//     join it (it would share NPCs by other rules), and updates itself.
+constexpr uint32_t kProtocolVersion = 19;
 
 constexpr uint16_t kDefaultPort = 47047;
 constexpr size_t kMaxPacketSize = 1200;

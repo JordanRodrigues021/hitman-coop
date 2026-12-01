@@ -1,5 +1,6 @@
 #include "HitmanCoop.h"
 #include "CoopText.h"
+#include "SteamLink.h"
 #include "CrashTrace.h"
 #include "BlackBox.h"
 #include "GameTweaks.h"
@@ -298,6 +299,7 @@ void HitmanCoop::Init() {
     Hooks::ZEntitySceneContext_LoadScene->AddDetour(this, &HitmanCoop::OnLoadScene);
     Hooks::ZEntitySceneContext_ClearScene->AddDetour(this, &HitmanCoop::OnClearScene);
     Hooks::ZActor_YouGotHit->AddDetour(this, &HitmanCoop::OnActorHit);
+    Hooks::ZHM5ItemWeapon_FireProjectiles->AddDetour(this, &HitmanCoop::OnFireProjectiles);
     Hooks::ZActor_SetOutfit->AddDetour(this, &HitmanCoop::OnActorSetOutfit);
     Hooks::ZKnowledge_SetGameTension->AddDetour(this, &HitmanCoop::OnSetGameTension);
     Hooks::ZAchievementManagerSimple_OnEventSent->AddDetour(this, &HitmanCoop::OnEventSent);
@@ -480,7 +482,7 @@ void HitmanCoop::OnEngineInitialized() {
     // A build made for another game version finds every function but reads NPCs, 47 and items at
     // the wrong places (players on 3.280 crashed with the 3.290 build the moment the partner's
     // stand-in appeared). An unknown version isn't held against it.
-    if (!m_AnyGameVersion && m_GameVersion != "unknown" && !m_GameVersion.starts_with(std::string(c_GameTarget) + "."))
+    if (!m_AnyGameVersion && m_GameVersion != "unknown" && !GameSupported(m_GameVersion))
         m_WrongGame = "This HITMAN Co-op build is for game " + std::string(c_GameTarget) + ".x, and this game is " + m_GameVersion +
             ". Co-op stays off so nothing can break: get the HITMAN Co-op build for your game version, or update the game.";
 
@@ -621,6 +623,26 @@ void HitmanCoop::LoadSettings() {
     m_Hotkeys = GetSettingBool("general", "hotkeys", true);
     m_WaitForPartner = GetSettingBool("general", "start_together", true);
     m_HudCorner = std::clamp(static_cast<int>(GetSettingInt("general", "hud_corner", 0)), 0, 3);
+    // The partner's silhouette in Instinct (a glow type of the game's; 0 off).
+    m_World.SetPartnerGlow(std::clamp(static_cast<int>(GetSettingInt("partner", "instinct_glow", -1)), -1, 29));
+    m_ShowSilhouette = GetSettingBool("partner", "instinct_silhouette", true);
+    m_Page = std::clamp(static_cast<int>(GetSettingInt("window", "page", 0)), 0, 5);
+    {
+        // Steam friends played with, most recent first ("id,id,...").
+        m_PlayedWith.clear();
+        const std::string s_List = GetSetting("steam", "played_with", "").c_str();
+        size_t i = 0;
+
+        while (i < s_List.size()) {
+            const size_t s_End = std::min(s_List.find(',', i), s_List.size());
+            if (const uint64_t s_Id = std::strtoull(s_List.substr(i, s_End - i).c_str(), nullptr, 10))
+                m_PlayedWith.push_back(s_Id);
+            i = s_End + 1;
+        }
+
+        SteamLink::SetPlayedWith(m_PlayedWith);
+    }
+    m_World.SetInstinctToggle(GetSettingBool("partner", "instinct_toggle", false));
     m_HudScale = std::clamp(static_cast<float>(GetSettingDouble("general", "hud_scale", 1.0)), 0.75f, 1.75f);
     m_HudOpacity = std::clamp(static_cast<float>(GetSettingDouble("general", "hud_opacity", 0.45)), 0.f, 1.f);
     m_ShowCompass = GetSettingBool("general", "show_compass", false);
@@ -739,6 +761,17 @@ void HitmanCoop::SaveSettings() {
     SetSettingBool("general", "show_notifications", m_ShowToasts);
     SetSettingBool("general", "show_hud", m_ShowHud);
     SetSettingBool("general", "show_name_tag", m_ShowNameTag);
+    SetSettingBool("partner", "instinct_silhouette", m_ShowSilhouette);
+    SetSettingInt("window", "page", m_Page);
+    {
+        std::string s_List;
+
+        for (const uint64_t s_Id : m_PlayedWith)
+            s_List += (s_List.empty() ? "" : ",") + std::to_string(s_Id);
+
+        SetSetting("steam", "played_with", s_List);
+    }
+    SetSettingBool("partner", "instinct_toggle", m_World.m_InstinctToggle);
     SetSettingBool("general", "auto_update", m_AutoUpdate);
     {
         char s_Level[16];
@@ -833,6 +866,11 @@ bool HitmanCoop::KeyAllowed() const {
     return s_Process == GetCurrentProcessId() && !m_WantText && !m_OverlayOpen && !GamePause::MenuOpen();
 }
 
+std::string HitmanCoop::WindowKey() {
+    const std::string s_Name = Hotkeys::Name(Hotkeys::Get(Hotkeys::Action::OpenWindow));
+    return s_Name.empty() ? std::string("~ (then CO-OP)") : s_Name;
+}
+
 void HitmanCoop::PushCommand(const Command& p_Command) {
     std::lock_guard s_Lock(m_CommandMutex);
     m_Commands.push_back(p_Command);
@@ -845,9 +883,15 @@ void HitmanCoop::UpdateHotkeys(double p_Now) {
     std::array<Hotkeys::Bind, Hotkeys::c_Count> s_Binds;
     std::array<bool, Hotkeys::c_Count> s_Down {};
 
+    // The window's key also works in the game's menus and with the window open (to close it):
+    // only typing and another program in front stop it.
+    DWORD s_Process = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &s_Process);
+    const bool s_WindowKeyAllowed = m_HotkeysSetting && s_Process == GetCurrentProcessId() && !m_WantText;
+
     for (int i = 0; i < Hotkeys::c_Count; ++i) {
         s_Binds[i] = Hotkeys::Get(static_cast<Action>(i));
-        s_Down[i] = s_Allowed && Hotkeys::Down(s_Binds[i]);
+        s_Down[i] = (i == static_cast<int>(Action::OpenWindow) ? s_WindowKeyAllowed : s_Allowed) && Hotkeys::Down(s_Binds[i]);
     }
 
     for (int i = 0; i < Hotkeys::c_Count; ++i) {
@@ -873,6 +917,8 @@ void HitmanCoop::UpdateHotkeys(double p_Now) {
             m_ToggleHudAsked = true;
         else if (s_Action == Action::ToggleRadar)
             m_ToggleRadarAsked = true;
+        else if (s_Action == Action::OpenWindow)
+            m_OpenWindowAsked = true;
         else if (s_Action == Action::HideOverlay) {
             m_HideOverlay = !m_HideOverlay;
             m_World.Notify(m_HideOverlay ? "Co-op overlay hidden (screenshot mode). Press the key again to bring it back." : "Co-op overlay back.");
@@ -1239,7 +1285,7 @@ void HitmanCoop::UpdateWaitForPartner(double p_Now, const coop::SessionStatus& p
         m_Waiting = true;
         m_WaitStart = p_Now;
         m_SkipWait = false;
-        m_World.Notify("Waiting for " + p_Status.peerName + " to load in, so you start together. Open CO-OP to start without them.");
+        m_World.Notify("Waiting for " + p_Status.peerName + " to load in, so you start together. Press " + WindowKey() + " to start without them.");
     }
 
     if (m_Waiting) {
@@ -1436,7 +1482,8 @@ void HitmanCoop::ProcessCommands(double p_Now) {
                     "Hosting, but the co-op server isn't available (" + s_ServerError + "). Friends can still join by IP address.");
             }
 
-            m_Session->Host(std::make_unique<coop::MultiSocket>(std::move(s_Udp), std::move(s_Relay)));
+            // And Steam friends, through Steam (invites, Join Game), on a Steam copy.
+            m_Session->Host(std::make_unique<coop::MultiSocket>(std::move(s_Udp), std::move(s_Relay), SteamLink::OpenSocket()));
         }
         else {
             std::string s_Code;
@@ -1458,6 +1505,18 @@ void HitmanCoop::ProcessCommands(double p_Now) {
                     s_Host = coop::Endpoint::Relay(coop::kRelayHostPeer);
                     s_Socket = std::move(s_Relay);
                     m_World.Notify("Joining with code " + s_Code + "...");
+                }
+            }
+            else if (uint64_t s_Friend = 0; SteamLink::ParseAddress(s_Command.address, s_Friend)) {
+                // A Steam friend's game: through Steam.
+                s_Socket = SteamLink::OpenSocket();
+
+                if (s_Socket) {
+                    SteamLink::ExpectPeer(s_Friend);
+                    s_Host = coop::Endpoint::Steam(s_Friend);
+                }
+                else {
+                    s_Error = "Steam isn't available here (" + SteamLink::Describe() + "). Join with a code or an address instead.";
                 }
             }
             else if (coop::ResolveEndpoint(s_Command.address, coop::kDefaultPort, s_Host, s_Error)) {
@@ -1503,7 +1562,7 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     if (!m_WelcomeShown) {
         m_WelcomeShown = true;
         m_Test.Trace("first frame update");
-        m_World.Notify(std::string("HITMAN Co-op ") + c_ModVersion + " by " + c_Author + " is ready. Press ~ and click CO-OP.");
+        m_World.Notify(std::string("Co-op ") + c_ModVersion + " is ready. Press " + WindowKey() + " to play with a friend.");
 
         if (!m_PreviousCrash.empty())
             m_World.NotifyAs(SdkWorld::ToastKind::Warning, "The game closed with an error last time. If co-op was running, "
@@ -1563,6 +1622,50 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
                 "). Get it from the mod's GitHub page.");
     }
 
+    // Co-op through Steam: started once Steam is signed in (tried every 5 s until then), our
+    // "hosting" presence kept for friends, and a friend's game we were asked to join (an invite we
+    // took, Join Game, or the game started for one) joined.
+    if (!SteamLink::Available() && s_Now - m_SteamTriedAt > 5.0) {
+        m_SteamTriedAt = s_Now;
+
+        if (SteamLink::Start() || !m_SteamTold) {
+            m_SteamTold = true;
+            CoopLog::Info("steam", "co-op through Steam: " + SteamLink::Describe());
+        }
+    }
+
+    if (SteamLink::Available()) {
+        const bool s_Hosting = m_Session && m_Session->Status().role == coop::SessionRole::Host;
+        SteamLink::SetHosting(s_Hosting);
+        SteamLink::Update(s_Now);
+
+        // A friend started hosting: said once, while we aren't in a session.
+        if (const std::optional<std::string> s_Host = SteamLink::TakeHostingNews(); s_Host && (!m_Session || !m_Session->Active()))
+            m_World.NotifyAs(SdkWorld::ToastKind::Partner, *s_Host + " is hosting co-op. Press " + WindowKey() + " to join them.");
+
+        // Remember a Steam friend we're playing with (listed first next time).
+        if (m_Session && m_Session->Status().state == coop::SessionState::Connected) {
+            uint64_t s_With = 0;
+
+            if (SteamLink::ParseAddress(m_Session->Status().peerAddress, s_With) &&
+                std::find(m_PlayedWith.begin(), m_PlayedWith.end(), s_With) == m_PlayedWith.end()) {
+                m_PlayedWith.insert(m_PlayedWith.begin(), s_With);
+
+                if (m_PlayedWith.size() > 12)
+                    m_PlayedWith.resize(12);
+
+                SteamLink::SetPlayedWith(m_PlayedWith);
+                m_SaveRequested = true;
+            }
+        }
+
+        if (const std::optional<uint64_t> s_Friend = SteamLink::TakeJoinRequest()) {
+            const std::string s_Name = SteamLink::NameOf(*s_Friend);
+            m_World.Notify("Joining " + s_Name + " through Steam...");
+            PushCommand({ Command::Kind::Join, SteamLink::Address(*s_Friend), 0, m_NameBuffer, m_RelayBuffer });
+        }
+    }
+
     ProcessCommands(s_Now);
 
     const bool s_JustEntered = m_World.UpdateSceneState();
@@ -1572,6 +1675,14 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
         m_Tally.Reset();
         m_MissionStart = s_Now;
         m_WaitEligibleUntil = s_Now + 20.0;
+
+        // The Freelancer safehouse ("snug") has no NPCs and nothing to share: said once, so a session
+        // there isn't taken for co-op not working (players pressed teamwork keys 60 times in one).
+        std::string s_Scene = m_World.CurrentScene().scene;
+        std::transform(s_Scene.begin(), s_Scene.end(), s_Scene.begin(), [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); });
+
+        if (s_Scene.find("/snug/") != std::string::npos && m_Session && m_Session->Active())
+            m_World.NotifyAs(SdkWorld::ToastKind::Warning, "The Freelancer safehouse has no co-op: start a mission (story, bonus, contract or Elusive Target) and you play it together.");
     }
 
     UpdateLoadStage(s_Now);
@@ -1616,9 +1727,9 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
 
         const float s_Dt = static_cast<float>(std::min(p_UpdateEvent.m_RealTimeDelta.ToSeconds(), 0.25));
 
-        // NPCs in earshot of something our 47 threw are ours to run while they look into it.
+        // NPCs in earshot of something our 47 threw or fired are ours to run while they look into it.
         for (const uint64_t s_Id : m_World.TakeNoiseClaims())
-            m_Session->ClaimNpc(s_Id, s_Now, 30.0, "heard something our 47 threw");
+            m_Session->ClaimNpc(s_Id, s_Now, 30.0, "heard something our 47 threw or fired");
 
         // Whatever goes wrong in the session (out of memory, a bug), the game goes on without it.
         try {
@@ -1656,6 +1767,8 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     UpdateHotkeys(s_Now);
     UpdateReconnect(s_Now);
     m_World.UpdateMarks();
+    m_World.UpdatePartnerGlow(m_ShowSilhouette);
+    m_World.UpdatePeerAlerts();
 
     // The game's own online connections (Steam, IOI's servers): drops logged, and told during co-op.
     const bool s_Connected = m_FrameStatus.state == coop::SessionState::Connected;
@@ -1703,7 +1816,7 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     // Shots that hit the partner's stand-in: both are told, once in a while.
     if (const int s_Hits = m_FriendlyHits.exchange(0); s_Hits > 0 && s_Now - m_FriendlyToldAt > 6.0 && m_FrameStatus.synced) {
         m_FriendlyToldAt = s_Now;
-        m_World.NotifyAs(SdkWorld::ToastKind::Warning, "You hit " + m_FrameStatus.peerName + "'s stand-in. No harm done: their own game decides what hits them.");
+        m_World.NotifyAs(SdkWorld::ToastKind::Warning, "You hit " + m_FrameStatus.peerName + ". No harm done: what hits them is decided in their own game.");
         m_Session->SendMissionEvent("Coop_FriendlyFire", "");
     }
 
@@ -1835,8 +1948,31 @@ void HitmanCoop::RunTestChannel(double p_Now) {
             ShowDebrief();
         else if (s_Verb == "hideoverlay")
             m_HideOverlay = s_Arg != "off";
-        else if (s_Verb == "openwindow")
-            m_ShowWindow = s_Arg != "off";
+        else if (s_Verb == "openwindow") {
+            // As the window's key does (the mouse freed, without the loader's menu); "page N" picks a page.
+            if ((s_Arg != "off") != m_ShowWindow || s_Arg == "key")
+                m_OpenWindowAsked = true;
+        }
+        else if (s_Verb == "standindump") {
+            std::ofstream s_File(m_Test.Path() + ".standin", std::ios::app);
+            s_File << "standin pose: " << m_World.DumpStandInPose() << "\n";
+        }
+        else if (s_Verb == "shotnoise") {
+            m_World.OnOwnShot();
+            m_Test.Trace("shot noise: " + std::to_string(m_World.TakeNoiseClaims().size()) + " calm NPCs in earshot");
+        }
+        else if (s_Verb == "glowsettings")
+            m_Test.Trace("glow settings: " + m_World.DescribeGlowSettings());
+        else if (s_Verb == "glowapply")
+            m_Test.Trace("glow apply: " + std::to_string(m_World.ApplyPartnerGlowColour()));
+        else if (s_Verb == "glowprops")
+            m_Test.Trace("glow properties:\n" + m_World.DescribeGlowProperties());
+        else if (s_Verb == "glow") {
+            m_World.SetPartnerGlow(std::clamp(std::atoi(s_Arg.c_str()), -1, 29));
+            m_Test.Trace("partner glow " + std::to_string(m_World.PartnerGlow()));
+        }
+        else if (s_Verb == "page")
+            m_Page = std::clamp(std::atoi(s_Arg.c_str()), 0, 5);
         else if (s_Verb == "diag")
             m_Test.Trace("diag: " + Diagnostics(m_Session ? m_Session->Status() : coop::SessionStatus {}));
         else if (s_Verb == "restart")
@@ -1957,6 +2093,8 @@ void HitmanCoop::RunTestChannel(double p_Now) {
             m_Test.Trace(m_World.ScriptTest(s_Arg));
         else if (s_Verb == "pins")
             m_Test.Trace(m_World.PinTest(s_Arg));
+        else if (s_Verb == "pickup")
+            m_Test.Trace(m_World.PickupTest(s_Arg));
         else if (s_Verb == "goto")
             m_Test.Trace(m_World.GotoTest(s_Arg));
         // blackbox: the flight recorder written beside the trace file, and how much it holds.
@@ -2097,7 +2235,7 @@ void HitmanCoop::RunTestChannel(double p_Now) {
            << ",\"message\":\"" << TestChannel::Escape(s_Status.message) << "\""
            << ",\"synced\":" << (s_Status.synced ? "true" : "false")
            << ",\"peer\":\"" << TestChannel::Escape(s_Status.peerName) << "\""
-           << ",\"pingMs\":" << s_Status.stats.rttMs
+           << ",\"pingMs\":" << s_Status.stats.pingMs << ",\"rttMs\":" << s_Status.stats.rttMs
            << ",\"npcsTracked\":" << s_Status.npcsTracked
            << ",\"inScene\":" << (m_World.IsInScene() ? "true" : "false")
            << ",\"scene\":\"" << TestChannel::Escape(s_Scene.scene) << "\""
@@ -2416,6 +2554,20 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnActorHit, IBaseCharacter* th, const SHi
         if (m_Session && m_FrameStatus.synced)
             if (const uint64_t s_Id = m_World.NpcIdOf(static_cast<ZActor*>(th)); s_Id != 0)
                 m_Session->ClaimNpc(s_Id, Now());
+    }
+
+    return HookResult<bool>(HookAction::Continue());
+}
+
+// Our 47 fired: the calm NPCs by the shot and where the bullet lands are ours to run, so they
+// hear it here and come to look (they were the partner's puppets, deaf in our game: the partner's
+// shots made no noise, seen in Sniper Assassin distractions).
+DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnFireProjectiles, ZHM5ItemWeapon* th, bool p_MayStartSound) {
+    if (th) {
+        const auto s_Local = SDK()->GetLocalPlayer();
+
+        if (s_Local && th->m_pOwner == s_Local.m_entityRef)
+            m_World.OnOwnShot();
     }
 
     return HookResult<bool>(HookAction::Continue());

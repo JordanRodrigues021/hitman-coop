@@ -74,6 +74,10 @@ public:
     // NPCs the session made puppets (run by the partner's game), so letting go of the partner's
     // victim leaves one of them a puppet.
     std::unordered_set<uint64_t> m_SessionPuppets;
+    // Alert levels we raised for the partner's alerts (see ApplyPeerAlerts): let down again once
+    // their alert ends, and never told back as ours.
+    std::unordered_map<uint64_t, int32_t> m_RaisedForPeer;
+    double m_PeerAlertsAt = -100.0;
     double m_SceneReadyAt = 0.0;
     void ApplyPendingPuppets();
     std::vector<PoseHook::Bone> m_NpcPoseBones;
@@ -150,6 +154,12 @@ public:
         float partnerDistance = 0.f;
         float partnerHeight = 0.f;  // metres above our 47 (below: negative)
         std::string partnerDisguise;
+        // The partner's silhouette while our Instinct is held: their stand-in's bones in the world,
+        // each with its parent's index (-1 for the root).
+        bool instinct = false;
+        bool gameGlow = false;      // the game's own Instinct glow shows the partner: nothing drawn over it
+        std::vector<coop::Vec3> partnerBones;
+        std::vector<int32_t> partnerParents;
         bool pulse = false;         // "where are you?": the partner's tag stands out
         int signal = -1;            // the partner's signal over their head (Signal_*), -1: none
         float signalAge = 0.f;
@@ -204,6 +214,32 @@ public:
 
     bool IsPartnerActor(const void* p_Character) const;
     void SetPartnerName(const std::string& p_Name) { m_PartnerName = p_Name; }
+    // The partner's silhouette in Instinct: the game's own glow on their stand-in (a type of
+    // ERenderGlowTypes; 0 off), shown only while our Instinct is held, like the game's targets.
+    // -1: automatic (the game's own glow, allies type, once its colour is the partner's; the mod's
+    // drawn silhouette until then or when the game's settings can't be found). 0: always drawn.
+    // 1..29: that glow type of the game's (tests).
+    void SetPartnerGlow(int p_Type) { m_PartnerGlow = p_Type; m_PartnerGlowAt = -100.0; }
+    int PartnerGlow() const { return m_PartnerGlow < 0 ? (m_GlowColoured > 0 ? 2 : 0) : m_PartnerGlow; }
+    void UpdatePartnerGlow(bool p_Show = true);
+    bool InstinctHeld() const;
+    // Instinct set to toggle in the game's options: each press turns it on or off ([partner] instinct_toggle).
+    void SetInstinctToggle(bool p_Toggle) { m_InstinctToggle = p_Toggle; }
+    bool m_InstinctToggle = false;
+    mutable bool m_InstinctOn = false, m_InstinctWasDown = false;
+    // Test: every property of the scene's entities whose name mentions glow, instinct or outline.
+    std::string DescribeGlowProperties() const;
+    // The game's own Instinct colours (its render settings entities, m_Glow<Type>Color...): which
+    // class holds them, how many are loaded, and the colours of the types co-op may take over.
+    std::string DescribeGlowSettings() const;
+    // The "allies" glow type (no mission uses it) recoloured in the game's render settings, so the
+    // partner glows in the game's own Instinct, in the partner colour. Number of settings changed.
+    int ApplyPartnerGlowColour();
+    void SetPartnerGlowColour(float p_R, float p_G, float p_B) { m_GlowColour[0] = p_R; m_GlowColour[1] = p_G; m_GlowColour[2] = p_B; m_GlowColouredAt = -100.0; m_GlowColoured = 0; }
+    int GlowColoured() const { return m_GlowColoured; }
+    // Test: the stand-in's raw pose (each bone's rotation, position and parent) and world matrix.
+    std::string DumpStandInPose() const;
+    void UpdatePeerAlerts();
 
     // For the test channel.
     bool HasPartner() const { return static_cast<bool>(m_Partner) && !m_PartnerHidden; }
@@ -467,11 +503,14 @@ public:
     std::vector<uint64_t> NpcsNamedIn(const std::string& p_EventJson, size_t p_Max = 6) const;
     // Calm NPCs in earshot of something our 47 threw since the last call.
     std::vector<uint64_t> TakeNoiseClaims();
+    // Our 47 fired a weapon: the shot and where it lands are noises (see TakeNoiseClaims).
+    void OnOwnShot();
     // "3 of 35 NPCs ..." for the diagnostics.
     std::string DescribeNpcIds() const;
     std::string ScriptTest(const std::string& p_Arg);
     std::string PinTest(const std::string& p_Arg);
     std::string GotoTest(const std::string& p_Arg);
+    std::string PickupTest(const std::string& p_Arg);
     // The Kill or Pacify event of the partner's victim came: its repository id (which later events
     // name it by) is kept, for an NPC with a name of its own. A crowd's "John Doe" is waited for
     // once only: kept by name, every later John Doe of ours was taken for the partner's.
@@ -482,6 +521,9 @@ public:
     // A Pacify (true) or Kill (false) event from our game: that NPC is knocked out, or no longer
     // just knocked out. IsPacified() doesn't say so.
     void NotePacified(const std::string& p_EventJson, bool p_Pacified);
+    bool KilledHere(uint64_t p_Id) const override;
+    // The game's Kill events of the last seconds, by the victim's name (the event has no id).
+    std::unordered_map<std::string, double> m_KillEventsByName;
     // Test channel: every bone of the stand-in gets an identity rotation, to see the override.
     void SetPoseIdentity(bool p_On) { m_PoseIdentity = p_On; m_Mirror = p_On; }
     // Once a frame on the game thread: points the pose hook at the local 47 and the stand-in.
@@ -727,9 +769,23 @@ private:
     bool m_StandInShownLogged = false;
     bool m_ToldCivilianStandIn = false;
     bool m_HasCivilianOutfit = false;
+    double m_CivilianSearchAt = -100.0;
+    bool m_CivilianNoneTold = false;
     coop::OutfitDesc m_CivilianOutfit;
     coop::OutfitDesc m_PartnerOutfit;
     std::string m_PartnerName = "Partner";
+    int m_PartnerGlow = -1;
+    double m_PartnerGlowAt = -100.0;
+    int m_PartnerGlowSet = -1;
+    float m_GlowColour[3] { 0.71f, 0.40f, 1.0f };
+    int m_GlowColoured = 0;          // render settings recoloured in this scene
+    double m_GlowColouredAt = -100.0;
+    coop::Vec3 m_VictimPickPrev {};  // our 47 at the last victim pick (its speed)
+    double m_VictimPickAt = -100.0;
+    mutable std::vector<int32_t> m_SilhouetteParents;
+    mutable const void* m_SilhouetteParentsOf = nullptr;
+    mutable std::string m_SilhouetteWhy, m_SilhouetteTold; // why the partner's silhouette is or isn't drawn (the log)
+    void* m_PartnerGlowOn = nullptr;
 
     mutable std::unordered_map<uint64_t, ZActor*> m_NpcsById;
     mutable std::unordered_map<uint64_t, int> m_IdCountScratch; // kept to avoid reallocating every scan

@@ -327,14 +327,14 @@ void Connection::ProcessAcks(uint16_t p_Ack, uint32_t p_AckBits, double p_Now) {
         auto& s_Sent = m_SentPackets[s_Seq % m_SentPackets.size()];
 
         if (s_Sent.valid && s_Sent.seq == s_Seq && !s_Sent.acked)
-            OnPacketAcked(s_Sent, p_Now);
+            OnPacketAcked(s_Sent, p_Now, i == 0);
     }
 
     while (!m_PendingReliable.empty() && m_PendingReliable.front().acked)
         m_PendingReliable.pop_front();
 }
 
-void Connection::OnPacketAcked(SentPacket& p_Packet, double p_Now) {
+void Connection::OnPacketAcked(SentPacket& p_Packet, double p_Now, bool p_Direct) {
     p_Packet.acked = true;
 
     // Every acked packet times the round trip, also those acked only in the bits (up to a send
@@ -346,6 +346,11 @@ void Connection::OnPacketAcked(SentPacket& p_Packet, double p_Now) {
         m_RttDeviation = m_RttDeviation * 0.9 + std::fabs(s_Sample - m_SmoothedRtt) * 0.1;
 
     m_SmoothedRtt = m_SmoothedRtt < 0.0 ? s_Sample : m_SmoothedRtt * 0.9 + s_Sample * 0.1;
+
+    // The ping: the packet the partner's ack names (acked as soon as it came), a spike counted
+    // less than a drop so one late frame doesn't jump the number on screen.
+    if (p_Direct)
+        m_Ping = m_Ping < 0.0 ? s_Sample : m_Ping + (s_Sample - m_Ping) * (s_Sample < m_Ping ? 0.2 : 0.08);
 
     if (p_Packet.reliableIds.empty() || m_PendingReliable.empty())
         return;
@@ -410,6 +415,7 @@ void Connection::CountArrival(uint32_t p_Expected) {
 ConnectionStats Connection::Stats() const {
     ConnectionStats s_Stats = m_Stats;
     s_Stats.rttMs = m_SmoothedRtt < 0.0 ? 0.0 : m_SmoothedRtt * 1000.0;
+    s_Stats.pingMs = m_Ping < 0.0 ? s_Stats.rttMs : std::min(m_Ping * 1000.0, s_Stats.rttMs);
     s_Stats.jitterMs = m_RttDeviation * 1000.0;
     s_Stats.reliablePending = m_PendingReliable.size();
     return s_Stats;

@@ -3,6 +3,46 @@
 All notable changes to HITMAN Co-op, created by **Jordan Rodrigues**.
 Both players always need the same version.
 
+## 0.15.0 (2026-12-01): made for game 3.300, with Steam invites
+
+Both players need 0.15.0 (network protocol 19: it doesn't connect to 0.14.0). 0.14.0 updates itself
+the next time the game starts, also on game 3.300. The full list is in
+[installer/WHATSNEW.txt](installer/WHATSNEW.txt).
+
+**Steam**
+- Steam invites (from the Play page or Steam's own overlay), "Join Game" from the friends list, and
+  the game started from an invite joining by itself. Traffic over Steam's networking (direct or
+  Valve's relays); only Steam friends are let in, and only while you host.
+- The Play page lists your Steam friends (playing HITMAN and hosting first, then the ones you've
+  played with); you're told when a friend starts hosting.
+
+**Instinct**
+- The partner glows purple in the game's own Instinct: the game's unused "allies" glow is recoloured
+  in its render settings when a mission loads, with the targets' range. A drawn silhouette is the
+  fallback. Only while Instinct is held (or toggled, with the Settings option).
+
+**The CO-OP window**
+- F2 opens it anywhere (missions and menus). Side menu in the game's style; Play page with HOST and
+  JOIN tiles, Steam friends, a large join code and a partner card; notification cards (at most four,
+  long ones stay longer, words kept whole); chat scrolls again; the last page is remembered.
+
+**Fixed**
+- Game 3.300: co-op switched off, and a crash on Restart Mission (a game patch had moved).
+- The partner glided in one pose since 0.14.0 (NPC pins applied to the partner).
+- Guards stuck alerted: alerts raised for the partner are let down when theirs end, never told back.
+- Targets dying at random: a death is told only by the game that runs the NPC or saw the kill, after
+  it stood a moment; a knock-out isn't told as a death.
+- NPCs changing hands by the hundred: the host keeps NPCs within 40 m; the client claims at 25 m and
+  lets go at 36 m; lost NPCs are let go only at 10 m, for longer each time.
+- No partner in missions with no NPCs (Hawke's Bay), and a log line every frame there; an item loop
+  (own item and the partner's copy shared an id); takedown victims not posed; walking past an NPC
+  counted as grabbing it; killing a knocked-out NPC didn't kill it in the other game.
+- The ping shown counted the partner's wait before acking (up to double the real one). It shows
+  directly acked packets now; playback still allows for the wait.
+- The partner's gunshots made no noise here: NPCs by the shot and where it lands are now run by the
+  shooter's game, as for thrown items.
+- Player-facing messages rewritten; the Freelancer safehouse says it has no co-op.
+
 ## 0.14.0 (2026-11-12): the milestone
 
 Both players need 0.14.0 (network protocol 18: it doesn't connect to 0.13.x). If you have 0.13.2 it

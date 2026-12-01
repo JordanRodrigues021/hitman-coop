@@ -19,6 +19,15 @@ def check(label, z):
     names = z.namelist()
     for want, data in built.items():
         hits = [n for n in names if n.replace('\\', '/').endswith('/' + want) or n == want]
+        # One download carries the 3.290/3.300 build (files/) and the 3.280 one (files-3.280/): the
+        # 3.280 copy is checked against its own build, the other against _build.
+        legacy = [n for n in hits if 'files-3.280/' in n.replace('\\', '/')]
+        if legacy and want == 'HitmanCoop.dll':
+            b3280 = open(os.path.join(root, '_build-3280', 'plugin', 'RelWithDebInfo', 'HitmanCoop.dll'), 'rb').read()
+            same = sha(z.read(legacy[0])) == sha(b3280)
+            print(label, 'files-3.280 HitmanCoop.dll same-as-3280-build=%s' % same)
+            ok = ok and same
+        hits = [n for n in hits if n not in legacy]
         if len(hits) != 1:
             print(label, want, 'MISSING or duplicated', hits); ok = False; continue
         got = z.read(hits[0])

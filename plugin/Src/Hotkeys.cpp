@@ -31,6 +31,7 @@ namespace {
         { "toggle_hud", "Show / hide the HUD", "Display", "" },
         { "toggle_radar", "Show / hide the radar", "Display", "" },
         { "hide_overlay", "Hide everything (screenshot mode)", "Display", "" },
+        { "open_window", "Open / close the CO-OP window", "Display", "F2" },
     };
 
     std::array<std::atomic<uint32_t>, Hotkeys::c_Count> g_Binds {};

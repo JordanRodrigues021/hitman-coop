@@ -27,7 +27,12 @@ struct Message {
 };
 
 struct ConnectionStats {
+    // Round trip of every acked packet, including those acked only later in a batch: playback's
+    // delay is tuned on it (it covers how late the partner's acks can come).
     double rttMs = 0.0;
+    // The link's own round trip ("ping"): only packets the partner acked straight away. What players
+    // see; rttMs is up to the partner's send interval higher (players read it as "double ping").
+    double pingMs = 0.0;
     uint64_t packetsSent = 0;
     uint64_t packetsReceived = 0;
     uint64_t packetsMalformed = 0;
@@ -100,7 +105,7 @@ private:
     };
 
     void ProcessAcks(uint16_t p_Ack, uint32_t p_AckBits, double p_Now);
-    void OnPacketAcked(SentPacket& p_Packet, double p_Now);
+    void OnPacketAcked(SentPacket& p_Packet, double p_Now, bool p_Direct);
     void DeliverReliable(uint16_t p_Id, MsgType p_Type, std::vector<uint8_t> p_Payload);
     double ResendInterval() const;
     void WritePacket(const std::vector<OutMessage>& p_Messages, double p_Now, std::vector<std::vector<uint8_t>>& p_Out);
@@ -136,6 +141,7 @@ private:
     double m_LastReceiveTime = 0.0;
     double m_SmoothedRtt = -1.0;
     double m_RttDeviation = 0.0;
+    double m_Ping = -1.0;
     bool m_Overflowed = false;
     // Loss: the partner's sequence numbers seen against those that should have come, by windows.
     uint32_t m_LossExpected = 0;

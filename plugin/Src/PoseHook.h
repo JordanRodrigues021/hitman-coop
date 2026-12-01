@@ -84,6 +84,10 @@ PinStats TakePinStats();
 // Diagnostics for the test channel.
 uint32_t SourceBoneCount();
 uint32_t TargetBoneCount();
+// The stand-in's pose as drawn this frame (each bone relative to its parent, the partner's turns on
+// the stand-in's own bone lengths) and the world matrix it was drawn with (rows: x, y, z axes,
+// position; row vectors). For the partner's silhouette in Instinct. False until one was seen.
+bool TargetWorldPose(std::vector<Bone>& p_Bones, float p_Rows[4][3]);
 uint64_t Calls();
 uint64_t TargetCalls();
 }

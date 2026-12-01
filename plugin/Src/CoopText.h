@@ -6,7 +6,7 @@
 #include <string_view>
 
 // Words and numbers the game-thread code and the UI share.
-inline constexpr const char* c_ModVersion = "0.14.0";
+inline constexpr const char* c_ModVersion = "0.15.0";
 
 // The game version this build is for (set by plugin/CMakeLists.txt from the SDK it is built
 // against): "3.290" normally, "3.280" for the build players who can't update get (the installer
@@ -18,6 +18,14 @@ inline constexpr const char* c_ModVersion = "0.14.0";
 #define COOP_SDK_VERSION 40201
 #endif
 inline constexpr const char* c_GameTarget = COOP_GAME_TARGET;
+// Game versions this build runs on. The 3.290 build also runs 3.300.x: the 2026-11-30 update kept
+// every ZHMModSDK 4.2.1 pattern (tools/check-sdk-patterns.py: all found, the four doubles resolve to
+// the right function) and ZActor's fields where the 4.2.1 headers put them (0x10B8, 0x119C).
+inline bool GameSupported(const std::string& p_GameVersion) {
+    if (p_GameVersion.rfind(std::string(c_GameTarget) + ".", 0) == 0)
+        return true;
+    return std::string(c_GameTarget) == "3.290" && p_GameVersion.rfind("3.300.", 0) == 0;
+}
 inline constexpr const char* c_SdkName = COOP_SDK_VERSION == 40201 ? "4.2.1" : COOP_SDK_VERSION == 40101 ? "4.1.1" : "4.0.0-rc.1";
 // In the DLL as it is, so tools/package.ps1 can tell the builds apart (and the log names it).
 inline constexpr const char* c_BuildMark = "HitmanCoop build for game " COOP_GAME_TARGET;

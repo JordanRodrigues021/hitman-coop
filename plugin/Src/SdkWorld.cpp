@@ -26,6 +26,8 @@
 #include "IModSDK.h"
 #include "Logging.h"
 
+#include <Glacier/Pins.h>
+#include <Glacier/ZInput.h>
 #include <Glacier/CompileReflection.h>
 #include <Glacier/EntityFactory.h>
 #include <Glacier/SExternalReferences.h>
@@ -43,6 +45,10 @@
 #include <Glacier/ZApplicationEngineWin32.h>
 #include <Glacier/ZContentKitManager.h>
 #include <Glacier/ZDelegate.h>
+#include <Glacier/SColorRGB.h>
+#include <Glacier/SColorRGBA.h>
+#include <Glacier/ZTypeRegistry.h>
+#include <Glacier/ZEntityManager.h>
 #include <Glacier/ZHitman5.h>
 #include <Glacier/ZModule.h>
 #include <Glacier/ZOutfit.h>
@@ -58,6 +64,9 @@ namespace {
 // "John Doe", and one knocked out made all of them count as down (the partner's game then knocked
 // them all out too).
 std::unordered_set<const void*> g_Pacified;
+// Knocked out NPCs the partner killed: the game won't kill one twice, so they are dead by the mod's
+// word (reported dead, their AI kept off so they never wake up).
+std::unordered_set<const void*> g_KilledDown;
 }
 
 static constexpr size_t c_MaxToasts = 6;
@@ -99,6 +108,8 @@ void SdkWorld::OnSceneLoading(const coop::SceneDesc& p_Scene) {
     m_Scene = p_Scene;
     m_SceneLoading = IsMissionScene(p_Scene.scene);
     m_InScene = false;
+    m_GlowColoured = 0;
+    m_GlowColouredAt = -100.0;
 }
 
 void SdkWorld::OnSceneCleared() {
@@ -169,6 +180,8 @@ void SdkWorld::OnSceneCleared() {
     CrashGuards::ClearPuppets();
     m_PendingPuppets.clear();
     m_SessionPuppets.clear();
+    m_RaisedForPeer.clear();
+    m_KillEventsByName.clear();
     m_RemoteVictimStilled = false;
     PoseHook::SetWatched({});
     m_RigBones = 0;
@@ -189,6 +202,7 @@ void SdkWorld::OnSceneCleared() {
     m_RigRejected.clear();
     m_PartnerKills.clear();
     g_Pacified.clear();
+    g_KilledDown.clear();
     m_Marks.clear();
     m_PartnerWantsPause = false;
     m_RestartAskedAt = -1.0;
@@ -221,9 +235,449 @@ void SdkWorld::OnSceneCleared() {
     m_PartnerHidden = false;
     m_PartnerOutfitWaitStart = -1.0;
     m_HasCivilianOutfit = false;
+    m_CivilianSearchAt = -100.0;
+    m_CivilianNoneTold = false;
     m_InScene = false;
+    m_GlowColoured = 0;
+    m_GlowColouredAt = -100.0;
     m_NpcsById.clear();
     // m_Scene and m_SceneLoading stay: the next scene's LoadScene may already have run.
+}
+
+void SdkWorld::UpdatePeerAlerts() {
+    // The partner's alert lists stopped coming (they left, or the link dropped): what we raised for
+    // them is let down as if their alerts had ended.
+    if (!m_RaisedForPeer.empty() && m_Now - m_PeerAlertsAt > 2.0)
+        ApplyPeerAlerts({});
+}
+
+// Instinct held right now (the game's own input actions: keyboard and mouse, and the controller's
+// button, which is also reload).
+// A property's name, its type's name and size, read under a guard: properties without a named
+// info block (aliases) point their "name" anywhere (the scan read through one and the game went down).
+static bool ReadPropertyNames(const SPropertyData* p_Prop, char* p_Name, size_t p_NameSize, char* p_Type, size_t p_TypeSize, uint16_t& p_Size) {
+    __try {
+        const char* s_Name = p_Prop->GetPropertyInfo()->m_pszPropertyName;
+        size_t i = 0;
+
+        for (; s_Name && i + 1 < p_NameSize && s_Name[i]; ++i)
+            p_Name[i] = s_Name[i];
+
+        p_Name[i] = 0;
+        p_Type[0] = 0;
+        p_Size = 0;
+
+        if (const IType* s_Type = p_Prop->m_pPropertyInfo->m_Type ? p_Prop->m_pPropertyInfo->m_Type->GetTypeInfo() : nullptr) {
+            p_Size = s_Type->m_nTypeSize;
+            size_t k = 0;
+
+            for (; s_Type->pszTypeName && k + 1 < p_TypeSize && s_Type->pszTypeName[k]; ++k)
+                p_Type[k] = s_Type->pszTypeName[k];
+
+            p_Type[k] = 0;
+        }
+
+        return i > 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool ReadFloats(const void* p_At, float* p_Out, int p_Count) {
+    __try {
+        for (int k = 0; k < p_Count; ++k)
+            p_Out[k] = static_cast<const float*>(p_At)[k];
+
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+std::string SdkWorld::DescribeGlowProperties() const {
+    std::string s_Out;
+    std::unordered_set<std::string> s_Seen;
+    int s_Lines = 0;
+
+    ForEachSceneEntity([&](uint64_t p_Key, const ZEntityRef& p_Ref) {
+        if (s_Lines >= 300 || !p_Ref.m_pObj)
+            return;
+
+        ZEntityType* s_Type = p_Ref->GetType();
+
+        if (!s_Type || !s_Type->m_pPropertyData)
+            return;
+
+        for (uint32_t i = 0; i < s_Type->m_pPropertyData->size() && s_Lines < 300; ++i) {
+            const SPropertyData& s_Prop = (*s_Type->m_pPropertyData)[i];
+            char s_NameBuf[128], s_TypeBuf[96];
+            uint16_t s_Size = 0;
+
+            if (!s_Prop.m_pPropertyInfo || !ReadPropertyNames(&s_Prop, s_NameBuf, sizeof(s_NameBuf), s_TypeBuf, sizeof(s_TypeBuf), s_Size))
+                continue;
+
+            std::string s_Name = s_NameBuf;
+            std::string s_Lower = s_Name;
+            std::transform(s_Lower.begin(), s_Lower.end(), s_Lower.begin(), [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); });
+
+            const bool s_Glowy = s_Lower.find("glow") != std::string::npos || s_Lower.find("instinct") != std::string::npos ||
+                s_Lower.find("outline") != std::string::npos || s_Lower.find("highlight") != std::string::npos ||
+                (s_Lower.find("colo") != std::string::npos && (s_Lower.find("npc") != std::string::npos || s_Lower.find("target") != std::string::npos ||
+                    s_Lower.find("enem") != std::string::npos || s_Lower.find("civil") != std::string::npos));
+
+            // Each name once; the per-actor glow selectors (hundreds of them) aren't what we look for.
+            if (!s_Glowy || s_Name == "m_eGlowType" || s_Name == "m_eInstinctGlow" || s_Name == "m_bSetGlowTypeWhenChanged" || !s_Seen.insert(s_Name).second)
+                continue;
+
+            char s_Line[400];
+            std::snprintf(s_Line, sizeof(s_Line), "%016llx %s (%s, %u bytes)", static_cast<unsigned long long>(p_Key), s_Name.c_str(), s_TypeBuf, s_Size);
+            s_Out += s_Line;
+
+            // Small values, as floats (colours are 3 or 4 of them), without a getter's side effects.
+            float s_F[4];
+
+            if (s_Size && s_Size <= 16 && s_Size % 4 == 0 && !(s_Prop.m_pPropertyInfo->m_Flags & E_HAS_GETTER_SETTER) &&
+                ReadFloats(reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(p_Ref.m_pObj) + s_Prop.m_nPropertyOffset), s_F, s_Size / 4)) {
+                s_Out += " =";
+
+                for (int k = 0; k < s_Size / 4; ++k) {
+                    std::snprintf(s_Line, sizeof(s_Line), " %.3f", s_F[k]);
+                    s_Out += s_Line;
+                }
+            }
+
+            s_Out += "\n";
+            ++s_Lines;
+        }
+    });
+
+    return s_Out.empty() ? "none found" : s_Out;
+}
+
+namespace {
+const char* const c_GlowNames[] = { "Allies", "VSOpponent", "Camera", "Civilian", "ContractTarget", "Traversal" };
+
+// Copies a property's bytes under a guard (render settings are plain data, but a stale entity isn't).
+bool CopyGuarded(const void* p_From, void* p_To, size_t p_Size) {
+    __try {
+        std::memcpy(p_To, p_From, p_Size);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// The property's entry in an entity's type (by name), or null.
+const SPropertyData* FindPropertyData(const ZEntityRef& p_Ref, const char* p_Name) {
+    const auto* s_Entity = p_Ref.GetEntity();
+    const auto* s_Type = s_Entity ? s_Entity->GetType() : nullptr;
+
+    if (!s_Type || !s_Type->m_pPropertyData)
+        return nullptr;
+
+    const uint32_t s_Id = Hash::Crc32(p_Name, std::strlen(p_Name));
+
+    for (uint32_t i = 0; i < s_Type->m_pPropertyData->size(); ++i)
+        if ((*s_Type->m_pPropertyData)[i].m_nPropertyID == s_Id)
+            return &(*s_Type->m_pPropertyData)[i];
+
+    return nullptr;
+}
+
+bool TypeOfPropertyGuarded(const SPropertyData* p_Prop, char* p_Name, size_t p_NameSize, uint16_t& p_Size) {
+    __try {
+        p_Name[0] = 0;
+        p_Size = 0;
+        const IType* s_Type = p_Prop->m_pPropertyInfo && p_Prop->m_pPropertyInfo->m_Type ? p_Prop->m_pPropertyInfo->m_Type->GetTypeInfo() : nullptr;
+
+        if (!s_Type || !s_Type->pszTypeName)
+            return false;
+
+        size_t i = 0;
+
+        for (; i + 1 < p_NameSize && s_Type->pszTypeName[i]; ++i)
+            p_Name[i] = s_Type->pszTypeName[i];
+
+        p_Name[i] = 0;
+        p_Size = s_Type->m_nTypeSize;
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+std::string TypeOfProperty(const SPropertyData* p_Prop) {
+    char s_Name[96];
+    uint16_t s_Size = 0;
+
+    if (!p_Prop || !TypeOfPropertyGuarded(p_Prop, s_Name, sizeof(s_Name), s_Size))
+        return "?";
+
+    return std::string(s_Name) + "/" + std::to_string(s_Size);
+}
+
+bool ClassHasPropertyGuarded(const IClassType* p_Class, const char* p_Property) {
+    __try {
+        for (uint16_t i = 0; i < p_Class->m_nProperties; ++i) {
+            const char* s_Name = p_Class->m_pProperties[i].m_pszPropertyName;
+
+            if (s_Name && std::strcmp(s_Name, p_Property) == 0)
+                return true;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+
+    return false;
+}
+
+// The classes that declare a property (from the type registry), for the report.
+std::string ClassDeclaring(const char* p_Property) {
+    if (!Globals::TypeRegistry || !*Globals::TypeRegistry)
+        return "?";
+
+    std::string s_Found;
+
+    for (const auto& s_Pair : (*Globals::TypeRegistry)->m_types) {
+        const STypeID* s_Id = s_Pair.second;
+        const IType* s_Type = s_Id ? s_Id->GetTypeInfo() : nullptr;
+
+        if (!s_Type || !s_Type->IsClass() || !s_Type->pszTypeName)
+            continue;
+
+        if (ClassHasPropertyGuarded(reinterpret_cast<const IClassType*>(s_Type), p_Property)) {
+            s_Found += s_Found.empty() ? "" : ",";
+            s_Found += s_Type->pszTypeName;
+        }
+    }
+
+    return s_Found.empty() ? "none" : s_Found;
+}
+}
+
+// Every entity carrying the game's glow colours: the scene's bricks, and every entity the entity
+// manager knows by id.
+static void ForEachGlowSettings(const SdkWorld& p_World, const std::function<void(uint64_t, const ZEntityRef&)>& p_Do) {
+    std::unordered_set<const void*> s_Seen;
+    auto s_Check = [&](uint64_t p_Key, const ZEntityRef& p_Ref) {
+        if (p_Ref.m_pObj && FindPropertyData(p_Ref, "m_GlowAlliesColor") && s_Seen.insert(p_Ref.m_pObj).second)
+            p_Do(p_Key, p_Ref);
+    };
+
+    p_World.ForEachSceneEntity(s_Check);
+
+    if (Globals::EntityManager) {
+        for (const auto& s_Pair : Globals::EntityManager->m_Entities)
+            s_Check(s_Pair.first, s_Pair.second);
+    }
+}
+
+std::string SdkWorld::DescribeGlowSettings() const {
+    std::string s_Out = "declared by " + ClassDeclaring("m_GlowAlliesColor") + ";";
+    int s_Count = 0;
+
+    ForEachGlowSettings(*this, [&](uint64_t p_Key, const ZEntityRef& p_Ref) {
+        if (++s_Count > 6)
+            return;
+
+        char s_Line[256];
+        std::snprintf(s_Line, sizeof(s_Line), " [%016llx]", static_cast<unsigned long long>(p_Key));
+        s_Out += s_Line;
+
+        for (const char* s_Glow : c_GlowNames) {
+            for (const char* s_Part : { "Color", "OutlineColor" }) {
+                const std::string s_Name = std::string("m_Glow") + s_Glow + s_Part;
+                const SPropertyData* s_Prop = FindPropertyData(p_Ref, s_Name.c_str());
+
+                if (!s_Prop)
+                    continue;
+
+                float s_F[4] {};
+                const bool s_Read = CopyGuarded(reinterpret_cast<const uint8_t*>(p_Ref.m_pObj) + s_Prop->m_nPropertyOffset, s_F, sizeof(s_F));
+                std::snprintf(s_Line, sizeof(s_Line), " %s%s=%s(%.2f %.2f %.2f %.2f)%s", s_Glow, s_Part[0] == 'O' ? "Out" : "",
+                    TypeOfProperty(s_Prop).c_str(), s_F[0], s_F[1], s_F[2], s_F[3], s_Read ? "" : "!");
+                s_Out += s_Line;
+            }
+
+            const std::string s_Width = std::string("m_fGlow") + s_Glow + "OutlineWidth";
+
+            if (const SPropertyData* s_Prop = FindPropertyData(p_Ref, s_Width.c_str())) {
+                float s_W = 0;
+                CopyGuarded(reinterpret_cast<const uint8_t*>(p_Ref.m_pObj) + s_Prop->m_nPropertyOffset, &s_W, 4);
+                std::snprintf(s_Line, sizeof(s_Line), " w=%.2f", s_W);
+                s_Out += s_Line;
+            }
+        }
+    });
+
+    // The fade distances (near, far) and vignettes of the partner's type and the targets'.
+    ForEachGlowSettings(*this, [&](uint64_t, const ZEntityRef& p_Ref) {
+        for (const char* s_Name : { "m_vGlowAlliesFadeNearFar", "m_vGlowContractFadeNearFar", "m_vGlowAlliesVignetteRadii", "m_vGlowContractVignetteRadii" }) {
+            if (const SPropertyData* s_Prop = FindPropertyData(p_Ref, s_Name)) {
+                float s_F[2] {};
+                CopyGuarded(reinterpret_cast<const uint8_t*>(p_Ref.m_pObj) + s_Prop->m_nPropertyOffset, s_F, sizeof(s_F));
+                char s_Line[160];
+                std::snprintf(s_Line, sizeof(s_Line), " %s=%s(%.1f %.1f)", s_Name + 7, TypeOfProperty(s_Prop).c_str(), s_F[0], s_F[1]);
+                s_Out += s_Line;
+            }
+        }
+    });
+
+    s_Out += " total " + std::to_string(s_Count);
+    return s_Out;
+}
+
+int SdkWorld::ApplyPartnerGlowColour() {
+    int s_Changed = 0;
+    const float r = m_GlowColour[0], g = m_GlowColour[1], b = m_GlowColour[2];
+
+    ForEachGlowSettings(*this, [&](uint64_t, const ZEntityRef& p_Ref) {
+        ZEntityRef s_Ref = p_Ref;
+        bool s_Any = false;
+
+        // Fill and outline, awake and unconscious (a knocked-out partner glows the same).
+        for (const char* s_Name : { "m_GlowAlliesColor", "m_GlowAlliesOutlineColor", "m_GlowAlliesUnconsciousColor", "m_GlowAlliesUnconsciousOutlineColor" }) {
+            const SPropertyData* s_Prop = FindPropertyData(p_Ref, s_Name);
+
+            if (!s_Prop)
+                continue;
+
+            const std::string s_TypeName = TypeOfProperty(s_Prop);
+            const bool s_Outline = std::strstr(s_Name, "Outline") != nullptr;
+            // The fill is the soft body colour, the outline the bright rim (as the game's targets).
+            // The game's own fills are faint (alpha 0.2 to 0.4), the outlines solid: the same here.
+            const float k = s_Outline ? 1.0f : 0.8f;
+            const float s_Alpha = s_Outline ? 1.0f : 0.3f;
+
+            if (s_TypeName.rfind("SColorRGBA", 0) == 0)
+                s_Any |= s_Ref.SetProperty(Hash::Crc32(s_Name, std::strlen(s_Name)), SColorRGBA { r * k, g * k, b * k, s_Alpha });
+            else if (s_TypeName.rfind("SColorRGB", 0) == 0)
+                s_Any |= s_Ref.SetProperty(Hash::Crc32(s_Name, std::strlen(s_Name)), SColorRGB { r * k, g * k, b * k });
+        }
+
+        // Seen as far, and through as much, as the game's targets: their fade distances, screen-edge
+        // vignette, fade speed and outline width (the allies type's own fade it out at range).
+        static constexpr const char* c_Copy[][2] = {
+            { "m_vGlowContractFadeNearFar", "m_vGlowAlliesFadeNearFar" },
+            { "m_vGlowContractVignetteRadii", "m_vGlowAlliesVignetteRadii" },
+            { "m_nGlowContractFadeSpeed", "m_nGlowAlliesFadeSpeed" },
+            { "m_fGlowContractTargetOutlineWidth", "m_fGlowAlliesOutlineWidth" },
+        };
+
+        for (const auto& s_Pair : c_Copy) {
+            const SPropertyData* s_From = FindPropertyData(p_Ref, s_Pair[0]);
+            const SPropertyData* s_To = FindPropertyData(p_Ref, s_Pair[1]);
+
+            if (!s_From || !s_To || s_From->m_nPropertyOffset == s_To->m_nPropertyOffset)
+                continue;
+
+            const std::string s_Type = TypeOfProperty(s_From);
+            const size_t s_Slash = s_Type.rfind('/');
+            const size_t s_Size = s_Slash == std::string::npos ? 0 : static_cast<size_t>(std::atoi(s_Type.c_str() + s_Slash + 1));
+
+            if (s_Type == "?" || s_Type != TypeOfProperty(s_To) || s_Size == 0 || s_Size > 16 ||
+                (s_From->GetPropertyInfo() && (s_From->GetPropertyInfo()->m_propertyInfo.m_Flags & EPropertyInfoFlags::E_HAS_GETTER_SETTER)) ||
+                (s_To->GetPropertyInfo() && (s_To->GetPropertyInfo()->m_propertyInfo.m_Flags & EPropertyInfoFlags::E_HAS_GETTER_SETTER)))
+                continue;
+
+            uint8_t* s_Base = reinterpret_cast<uint8_t*>(p_Ref.m_pObj);
+            uint8_t s_Bytes[16];
+
+            if (CopyGuarded(s_Base + s_From->m_nPropertyOffset, s_Bytes, s_Size))
+                s_Any |= CopyGuarded(s_Bytes, s_Base + s_To->m_nPropertyOffset, s_Size);
+        }
+
+        if (s_Any)
+            ++s_Changed;
+    });
+
+    return s_Changed;
+}
+
+
+std::string SdkWorld::DumpStandInPose() const {
+    std::vector<PoseHook::Bone> s_Pose;
+    float s_Rows[4][3];
+
+    if (!PoseHook::TargetWorldPose(s_Pose, s_Rows))
+        return "no pose";
+
+    const std::vector<int32_t>& s_Parents = m_RigParents.empty() ? m_SilhouetteParents : m_RigParents;
+    std::string s_Out;
+    char s_Line[256];
+
+    for (int r = 0; r < 4; ++r) {
+        std::snprintf(s_Line, sizeof(s_Line), "W %.4f %.4f %.4f|", s_Rows[r][0], s_Rows[r][1], s_Rows[r][2]);
+        s_Out += s_Line;
+    }
+
+    for (size_t i = 0; i < s_Pose.size(); ++i) {
+        const auto& b = s_Pose[i];
+        std::snprintf(s_Line, sizeof(s_Line), "B %zu %d %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f|", i, i < s_Parents.size() ? s_Parents[i] : -9,
+            b.rot[0], b.rot[1], b.rot[2], b.rot[3], b.pos[0], b.pos[1], b.pos[2], b.pos[3]);
+        s_Out += s_Line;
+    }
+
+    return s_Out;
+}
+
+bool SdkWorld::InstinctHeld() const {
+    static ZInputAction s_Kbm("eIAKBMInstinct");
+    static ZInputAction s_Pad("eIAGCReloadInstinct_Hold");
+
+    if (!Functions::ZInputAction_Digital->Exists())
+        return false;
+
+    const bool s_Down = Functions::ZInputAction_Digital->Call(&s_Kbm, -1) || Functions::ZInputAction_Digital->Call(&s_Pad, -1);
+
+    if (!m_InstinctToggle)
+        return s_Down;
+
+    if (s_Down && !m_InstinctWasDown)
+        m_InstinctOn = !m_InstinctOn;
+
+    m_InstinctWasDown = s_Down;
+    return m_InstinctOn;
+}
+
+void SdkWorld::UpdatePartnerGlow(bool p_Show) {
+    if (m_Trace && m_SilhouetteWhy != m_SilhouetteTold) {
+        m_SilhouetteTold = m_SilhouetteWhy;
+        m_Trace("partner silhouette: " + m_SilhouetteWhy);
+    }
+
+    // The game's own Instinct colours: the allies type made the partner colour, once per scene (and
+    // again now and then: a scene part streamed in may bring its own settings).
+    if (m_InScene && m_Now - m_GlowColouredAt > (m_GlowColoured ? 20.0 : 3.0)) {
+        m_GlowColouredAt = m_Now;
+        const int s_Count = ApplyPartnerGlowColour();
+
+        if (s_Count != m_GlowColoured && m_Trace)
+            m_Trace("instinct colours: " + std::to_string(s_Count) + " render settings recoloured");
+
+        m_GlowColoured = s_Count;
+    }
+
+    if (!m_PartnerActor || m_PartnerHidden)
+        return;
+
+    // Only while our Instinct is on, as the game shows its targets; nothing otherwise.
+    const int s_Want = p_Show && PartnerGlow() > 0 && InstinctHeld() ? PartnerGlow() : 0;
+    const bool s_Same = s_Want == m_PartnerGlowSet && m_PartnerGlowOn == m_PartnerActor;
+
+    // Set again every second while on (the game resets an actor's glow when its state changes).
+    if (s_Same && (s_Want == 0 || m_Now - m_PartnerGlowAt < 1.0))
+        return;
+
+    m_PartnerGlowAt = m_Now;
+    m_PartnerGlowOn = m_PartnerActor;
+    m_PartnerGlowSet = s_Want;
+    m_PartnerActor->m_rCharacter.m_entityRef.SignalInputPin(static_cast<uint32_t>(ZHMPin::SetGlowType),
+        ZObjectRef::From(static_cast<ERenderGlowTypes>(std::clamp(s_Want, 0, 29))));
 }
 
 bool SdkWorld::UpdateSceneState() {
@@ -460,7 +914,7 @@ SdkWorld::Spawn SdkWorld::WaitFor(const char* p_What) {
 
     if (m_SpawnWaitTold == 1 && m_Now - m_SpawnWaitSince > 20.0) {
         m_SpawnWaitTold = 2;
-        Notify(std::string("Can't show your partner yet: waiting for ") + p_What + ".");
+        Notify(std::string("Your partner appears as soon as the mission is ready (waiting for ") + p_What + ").");
     }
 
     return Spawn::Waiting;
@@ -509,7 +963,7 @@ SdkWorld::Spawn SdkWorld::SpawnPartner(const coop::Transform& p_Xf) {
             return WaitFor("the game's NPC template to load");
 
         Logger::Error("[HitmanCoop] The NPC actor template could not be loaded; cannot show partner.");
-        Notify("Can't show your partner in this mission (actor template not loaded).");
+        NotifyAs(ToastKind::Warning, "Your partner can't be shown in this mission. Co-op still works: follow their marker and radar dot.");
         m_SpawnFailure = "the game's NPC template could not be loaded";
         return Spawn::Failed;
     }
@@ -523,7 +977,7 @@ SdkWorld::Spawn SdkWorld::SpawnPartner(const coop::Transform& p_Xf) {
 
     if (!s_Entity) {
         Logger::Error("[HitmanCoop] Could not spawn the partner actor.");
-        Notify("Can't show your partner in this mission (the game refused to spawn it).");
+        NotifyAs(ToastKind::Warning, "Your partner can't be shown in this mission. Co-op still works: follow their marker and radar dot.");
         m_SpawnFailure = "the game refused to spawn it";
         return Spawn::Failed;
     }
@@ -532,7 +986,7 @@ SdkWorld::Spawn SdkWorld::SpawnPartner(const coop::Transform& p_Xf) {
 
     if (!s_Actor) {
         Logger::Error("[HitmanCoop] The partner actor spawned without an actor interface.");
-        Notify("Can't show your partner in this mission (the game made something else of it).");
+        NotifyAs(ToastKind::Warning, "Your partner can't be shown in this mission. Co-op still works: follow their marker and radar dot.");
         m_SpawnFailure = "it spawned without an actor";
         return Spawn::Failed;
     }
@@ -596,7 +1050,7 @@ SdkWorld::Spawn SdkWorld::SpawnPartner(const coop::Transform& p_Xf) {
 
     if (!m_HasPartnerOutfit && !m_ToldCivilianStandIn) {
         m_ToldCivilianStandIn = true;
-        Notify(m_PartnerName + "'s outfit isn't known here yet: you see them in civilian clothes (with 47's head). Look for their name tag.");
+        Notify(m_PartnerName + " shows in a stand-by outfit until theirs loads here. Their purple marker shows who they are.");
     }
 
     return Spawn::Done;
@@ -846,12 +1300,12 @@ coop::Transform Rebase(const coop::Transform& p_Xf, const coop::Transform& p_Fro
 }
 
 bool Pacified(ZActor* p_Actor) {
-    return p_Actor->IsPacified() || g_Pacified.contains(p_Actor);
+    return !g_KilledDown.contains(p_Actor) && (p_Actor->IsPacified() || g_Pacified.contains(p_Actor));
 }
 
 // IsDead() is true for a knocked out NPC too (3.280.0).
 bool Dead(ZActor* p_Actor) {
-    return p_Actor->IsDead() && !Pacified(p_Actor);
+    return g_KilledDown.contains(p_Actor) || (p_Actor->IsDead() && !Pacified(p_Actor));
 }
 
 // Matches two skeletons' bones by their place in the hierarchy (root to root, then each parent's
@@ -899,6 +1353,14 @@ void SdkWorld::PickLocalVictim() {
     // a body being dragged, and the last victim for a few seconds after it goes down, so the
     // fall plays out. Bodies lying near 47 aren't streamed.
     if (m_InScene && GetLocalAvatar(s_Local)) {
+        // How fast our 47 moves: walking past an NPC isn't contact (a takedown or a fight has 47
+        // all but stopped). Within arm's reach while walking held the NPC still in the partner's
+        // game and passed it between the games.
+        const double s_Dt = m_Now - m_VictimPickAt;
+        const float s_Speed = s_Dt > 0.0 && s_Dt < 0.5 ? coop::Distance(s_Local.pos, m_VictimPickPrev) / static_cast<float>(s_Dt) : 0.f;
+        m_VictimPickPrev = s_Local.pos;
+        m_VictimPickAt = m_Now;
+
         for (const auto& [s_Id, s_Actor] : m_NpcsById) {
             if (!s_Actor || !s_Actor->m_bEnabled || m_HeldDown.count(s_Id) || s_Actor == m_RemoteVictim)
                 continue;
@@ -922,7 +1384,7 @@ void SdkWorld::PickLocalVictim() {
                      s_Distance < 3.f)
                 s_Score = s_Distance - 5.f;
             // (A fist fight starts from a little further than a takedown.)
-            else if (!s_Down && s_Distance < 1.25f)
+            else if (!s_Down && s_Distance < 1.25f && (s_Speed < 0.7f || s_Actor == m_LocalVictim))
                 s_Score = s_Distance;
             else
                 continue;
@@ -1101,10 +1563,11 @@ void SdkWorld::ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, cons
             return;
         }
 
-        // (A body's own pose, lying, is nothing like the partner's drag of it: compared bone by bone
-        // it always "differed" and was dragged unposed. It is the same NPC as theirs, so the same
-        // skeleton: only its bone count is checked.)
-        if (m_RemoteVictimDowned && !m_VictimTest) {
+        // It is the same NPC as theirs, so the same skeleton: only its bone count is checked. Compared
+        // bone by bone, a body's pose lying (and a standing victim's mid-takedown, 88 to 100 bones
+        // apart in a live session's log) always "differed", and four of twenty takedowns were
+        // never posed.
+        if (!m_VictimTest) {
             m_RemoteVictimRigDiffer = static_cast<int>(s_Native.size() > m_RemoteVictimBones.size() ? s_Native.size() - m_RemoteVictimBones.size()
                                                                                                      : m_RemoteVictimBones.size() - s_Native.size());
             m_RemoteVictimRig = m_RemoteVictimRigDiffer == 0 ? 1 : -1;
@@ -1645,6 +2108,16 @@ bool SdkWorld::PacifyForPartner(ZActor* p_Actor) {
     return Hooks::ZActor_YouGotHit->Call(static_cast<IBaseCharacter*>(p_Actor), *static_cast<const SHitInfo*>(s_Hit.Data()));
 }
 
+bool SdkWorld::KilledHere(uint64_t p_Id) const {
+    const auto s_Actor = m_NpcsById.find(p_Id);
+
+    if (s_Actor == m_NpcsById.end() || !s_Actor->second)
+        return false;
+
+    const auto s_Kill = m_KillEventsByName.find(s_Actor->second->m_sActorName.c_str());
+    return s_Kill != m_KillEventsByName.end() && m_Now - s_Kill->second < 8.0;
+}
+
 void SdkWorld::NotePacified(const std::string& p_EventJson, bool p_Pacified) {
     const std::string c_Key = "\"ActorName\":\"";
 
@@ -1655,6 +2128,9 @@ void SdkWorld::NotePacified(const std::string& p_EventJson, bool p_Pacified) {
 
     const size_t s_Start = s_At + c_Key.size();
     const std::string s_Name = p_EventJson.substr(s_Start, p_EventJson.find('"', s_Start) - s_Start);
+
+    if (!p_Pacified)
+        m_KillEventsByName[s_Name] = m_Now;
 
     // The event names the NPC only by name, and many share theirs ("John Doe"): of those, the one
     // that just went down (a knock-out) or lay knocked out (a kill), nearest our 47 (whose doing it
@@ -2103,15 +2579,16 @@ coop::OutfitDesc SdkWorld::StandInOutfit(const coop::OutfitDesc& p_Wanted) {
     if (s_Wanted && s_Wanted->m_pInterfaceRef && (!s_Wanted->m_pInterfaceRef->m_bIsHitmanSuit || m_HeroSuitStandIn))
         return p_Wanted;
 
-    if (!m_HasCivilianOutfit) {
+    // Looked for at most once a second while there is none: a mission that starts with no NPC in it
+    // (Hawke's Bay) searched, and logged, every frame.
+    if (!m_HasCivilianOutfit && m_Now - m_CivilianSearchAt >= 1.0) {
+        m_CivilianSearchAt = m_Now;
         std::unordered_map<ZGlobalOutfitKit*, std::pair<int, ZActor*>> s_Counts;
-
-        for (const auto& s_Entry : Globals::ActorManager->m_activatedActors) {
-            ZActor* s_Actor = s_Entry.m_pInterfaceRef;
+        const auto Count = [&](ZActor* s_Actor, bool p_EnabledOnly) {
             ZGlobalOutfitKit* s_Kit = s_Actor ? s_Actor->m_rOutfit.m_pInterfaceRef : nullptr;
 
-            if (!s_Kit || s_Actor == m_PartnerActor || !s_Actor->m_bEnabled || s_Kit->m_bIsHitmanSuit)
-                continue;
+            if (!s_Kit || s_Actor == m_PartnerActor || (p_EnabledOnly && !s_Actor->m_bEnabled) || s_Kit->m_bIsHitmanSuit)
+                return;
 
             // Civilian outfits first; any other NPC outfit only if the mission has no civilians,
             // because an NPC in one of 47's suits crashes the game when it sees a kill.
@@ -2119,7 +2596,16 @@ coop::OutfitDesc SdkWorld::StandInOutfit(const coop::OutfitDesc& p_Wanted) {
             auto& s_Count = s_Counts[s_Kit];
             s_Count.first += s_Civilian ? 1000 : 1;
             s_Count.second = s_Actor;
-        }
+        };
+
+        for (const auto& s_Entry : Globals::ActorManager->m_activatedActors)
+            Count(s_Entry.m_pInterfaceRef, true);
+
+        // None in the mission yet (Hawke's Bay starts empty, 35 waiting to come in): any of the
+        // mission's actors, in or not.
+        if (s_Counts.empty())
+            for (const auto& s_Ref : Globals::ActorManager->m_aActors)
+                Count(s_Ref.m_pInterfaceRef, false);
 
         int s_BestScore = -1;
 
@@ -2137,8 +2623,10 @@ coop::OutfitDesc SdkWorld::StandInOutfit(const coop::OutfitDesc& p_Wanted) {
 
         m_HasCivilianOutfit = s_BestScore >= 0 && !m_CivilianOutfit.repositoryId.empty();
 
-        if (m_Trace)
-            m_Trace("partner: stand-in outfit for 47's suits: " + (m_HasCivilianOutfit ? m_CivilianOutfit.repositoryId : "none found"));
+        if (m_Trace && (m_HasCivilianOutfit || !m_CivilianNoneTold)) {
+            m_CivilianNoneTold = !m_HasCivilianOutfit;
+            m_Trace("partner: stand-in outfit for 47's suits: " + (m_HasCivilianOutfit ? m_CivilianOutfit.repositoryId : "none found (looking again every second)"));
+        }
     }
 
     return m_HasCivilianOutfit ? m_CivilianOutfit : p_Wanted;
@@ -2208,8 +2696,8 @@ void SdkWorld::ApplyPartnerOutfit() {
     // mission.
     if (m_HasPartnerOutfit && s_Use.repositoryId != m_PartnerOutfit.repositoryId && !m_ToldCivilianStandIn) {
         m_ToldCivilianStandIn = true;
-        Notify(m_PartnerName + " wears one of 47's suits: you see them in civilian clothes (with 47's head), "
-            "because the game crashes with a suit on a stand-in. Look for their name tag.");
+        Notify(m_PartnerName + " is in one of 47's suits: here they show in a local outfit with 47's face. Their purple marker "
+            "shows who they are.");
     }
 
     // Matched again for the new body (see CheckPartnerSkeleton), hidden meanwhile.
@@ -2430,9 +2918,14 @@ void SdkWorld::CollectAlerts(std::vector<coop::NpcAlert>& p_Out) {
 
         const int32_t s_Tension = CrashGuards::TensionOf(s_Npc->m_pKnowledge);
 
-        // Only what our game came to by itself: an NPC we keep alert for the partner is theirs.
+        // Only what our game came to by itself: an NPC we keep alert for the partner is theirs,
+        // and so is a puppet's level (its AI runs in the partner's game). A level we raised for
+        // them, told back as ours, kept both games' guards up for the rest of the mission.
         if (s_Tension <= static_cast<int32_t>(EGameTension::EGT_Ambient) ||
-            s_Tension <= CrashGuards::AlertFloor(s_Npc->m_pKnowledge))
+            s_Tension <= CrashGuards::AlertFloor(s_Npc->m_pKnowledge) || m_SessionPuppets.count(s_Id))
+            continue;
+
+        if (const auto s_Raised = m_RaisedForPeer.find(s_Id); s_Raised != m_RaisedForPeer.end() && s_Tension <= s_Raised->second)
             continue;
 
         p_Out.push_back({ s_Id, static_cast<uint8_t>(std::min<int32_t>(s_Tension, 255)) });
@@ -2454,8 +2947,34 @@ void SdkWorld::ApplyPeerAlerts(const std::vector<coop::NpcAlert>& p_Alerts) {
         const int32_t s_Floor = std::min<int32_t>(s_Alert.tension, c_Cap);
         s_Floors.emplace_back(s_Npc->m_pKnowledge, s_Floor);
 
-        if (CrashGuards::TensionOf(s_Npc->m_pKnowledge) < s_Floor)
+        if (CrashGuards::TensionOf(s_Npc->m_pKnowledge) < s_Floor) {
             Hooks::ZKnowledge_SetGameTension->Call(s_Npc->m_pKnowledge, static_cast<EGameTension>(s_Floor));
+            m_RaisedForPeer[s_Alert.id] = s_Floor;
+        }
+        else if (const auto s_It = m_RaisedForPeer.find(s_Alert.id); s_It != m_RaisedForPeer.end())
+            s_It->second = std::max(s_It->second, s_Floor);
+    }
+
+    // The partner's alert is over for these: let ours down again, unless our own AI has since
+    // gone further by itself (a puppet's always: its AI doesn't run here, nothing else would).
+    m_PeerAlertsAt = m_Now;
+
+    for (auto s_It = m_RaisedForPeer.begin(); s_It != m_RaisedForPeer.end();) {
+        const bool s_Still = std::any_of(p_Alerts.begin(), p_Alerts.end(), [&](const coop::NpcAlert& a) { return a.id == s_It->first; });
+
+        if (s_Still) {
+            ++s_It;
+            continue;
+        }
+
+        if (ZActor* s_Npc = FindNpc(s_It->first); s_Npc && s_Npc->m_pKnowledge && !ActorDown(s_Npc)) {
+            const int32_t s_Now = CrashGuards::TensionOf(s_Npc->m_pKnowledge);
+
+            if (m_SessionPuppets.count(s_It->first) || s_Now <= s_It->second)
+                Hooks::ZKnowledge_SetGameTension->Call(s_Npc->m_pKnowledge, EGameTension::EGT_Ambient);
+        }
+
+        s_It = m_RaisedForPeer.erase(s_It);
     }
 
     // Held a little longer than the partner sends (every 0.2 s), so a lost packet changes nothing.
@@ -2692,6 +3211,19 @@ bool SdkWorld::GetNpcPose(uint64_t p_Id, coop::Pose& p_Out) {
 void SdkWorld::KillNpc(uint64_t p_Id) {
     ZActor* s_Actor = FindNpc(p_Id);
 
+    // Knocked out here and killed in the partner's game: dead here too, by our word (see
+    // g_KilledDown). It stayed knocked out, and could be woken up.
+    if (s_Actor && !s_Actor->IsAlive() && Pacified(s_Actor)) {
+        g_KilledDown.insert(s_Actor);
+        CrashGuards::SetPuppet(s_Actor, true);
+        m_DownForPartner.insert(p_Id);
+
+        if (m_Trace)
+            m_Trace(std::string("kill: ") + s_Actor->m_sActorName.c_str() + " lay knocked out here and was killed in the partner's game: dead here too");
+
+        return;
+    }
+
     if (!s_Actor || !s_Actor->IsAlive())
         return;
 
@@ -2884,6 +3416,14 @@ void SdkWorld::ForEachItem(F&& p_Do, bool p_All) const {
         return;
 
     std::unordered_map<uint64_t, int> s_Count;
+    // Ids the partner's items' copies go by here: both games make the same entity ids up for a
+    // loadout, so our own item and the copy of the partner's of the same kind had one id between
+    // them, and each scan saw it taken and put back (thousands of times in a Dubai session). Ours
+    // goes by another id while a copy has that one.
+    std::unordered_set<uint64_t> s_CopyIds;
+
+    for (const auto& [s_Obj, s_CopyId] : m_CopyByItem)
+        s_CopyIds.insert(s_CopyId);
 
     for (auto* s_Entry = s_Items.begin; s_Entry != s_Items.end; ++s_Entry)
         if (ItemUsable(*s_Entry) && !m_ItemKeys.contains(s_Entry->m_entityRef.m_pObj))
@@ -2906,6 +3446,9 @@ void SdkWorld::ForEachItem(F&& p_Do, bool p_All) const {
 
             if (s_Count[s_Id] != 1 && !p_All)
                 continue;
+
+            if (s_CopyIds.contains(s_Id))
+                s_Id = Mix(s_Id, 0x0A11) | 1; // never 0
         }
 
         if (auto* s_Item = s_Entry.m_entityRef.QueryInterface<ZHM5Item>())
@@ -5817,6 +6360,70 @@ SdkWorld::Overlay SdkWorld::BuildOverlay() const {
         s_Out.partnerDistance = coop::Distance(s_Local.pos, s_Partner);
         s_Out.partnerHeight = s_Partner.z - s_Local.pos.z;
         s_Out.partnerDisguise = PartnerDisguise();
+        s_Out.instinct = InstinctHeld();
+        s_Out.gameGlow = PartnerGlow() > 0;
+        std::string& s_Why = m_SilhouetteWhy;
+        // The stand-in's parent list: the one matched to the partner's skeleton, or found from the
+        // stand-in itself (once per stand-in) when the partner hasn't sent theirs.
+        if (s_Out.instinct && m_RigParents.empty() && m_PartnerActor && m_SilhouetteParentsOf != m_PartnerActor && PoseHook::TargetBoneCount() > 1) {
+            m_SilhouetteParentsOf = m_PartnerActor;
+            const auto s_Found = RigScan::FindParents(AnimatorOf(m_PartnerActor), PoseHook::TargetBoneCount());
+            m_SilhouetteParents = s_Found.empty() ? std::vector<int32_t> {} : s_Found[0].parents;
+        }
+
+        const std::vector<int32_t>& s_Parents = m_RigParents.empty() ? m_SilhouetteParents : m_RigParents;
+        s_Why = !s_Out.instinct ? "instinct off" : PartnerGlow() != 0 ? "the game's own Instinct glow" :
+            s_Parents.empty() ? "the stand-in's skeleton isn't known yet" : "";
+
+        // Each bone of the stand-in as drawn this frame, in the world (row vectors, as the engine:
+        // a bone's model transform is its own times its parent's; the world's comes last).
+        if (s_Out.instinct && PartnerGlow() == 0 && !s_Parents.empty()) {
+            std::vector<PoseHook::Bone> s_Pose;
+            float s_Rows[4][3];
+
+            if (!PoseHook::TargetWorldPose(s_Pose, s_Rows))
+                s_Why = "no pose of the stand-in yet";
+            else if (s_Pose.size() != s_Parents.size())
+                s_Why = "pose has " + std::to_string(s_Pose.size()) + " bones, skeleton " + std::to_string(s_Parents.size());
+            else {
+                using namespace DirectX;
+                const XMMATRIX s_World(s_Rows[0][0], s_Rows[0][1], s_Rows[0][2], 0.f, s_Rows[1][0], s_Rows[1][1], s_Rows[1][2], 0.f,
+                    s_Rows[2][0], s_Rows[2][1], s_Rows[2][2], 0.f, s_Rows[3][0], s_Rows[3][1], s_Rows[3][2], 1.f);
+                std::vector<XMMATRIX> s_Model(s_Pose.size());
+                s_Out.partnerBones.resize(s_Pose.size());
+                s_Out.partnerParents.assign(s_Parents.begin(), s_Parents.end());
+                bool s_Ok = true;
+
+                for (size_t i = 0; i < s_Pose.size() && s_Ok; ++i) {
+                    const auto& b = s_Pose[i];
+                    XMMATRIX s_Local = XMMatrixRotationQuaternion(XMQuaternionNormalize(XMVectorSet(b.rot[0], b.rot[1], b.rot[2], b.rot[3])));
+                    s_Local.r[3] = XMVectorSet(b.pos[0], b.pos[1], b.pos[2], 1.f);
+                    const int32_t s_Parent = s_Parents[i];
+
+                    // Parents come before their children; anything else isn't a skeleton we can read.
+                    if (s_Parent >= static_cast<int32_t>(i)) {
+                        s_Ok = false;
+                        break;
+                    }
+
+                    s_Model[i] = s_Parent < 0 ? s_Local : XMMatrixMultiply(s_Local, s_Model[s_Parent]);
+                    XMFLOAT3 s_P;
+                    XMStoreFloat3(&s_P, XMVector3Transform(XMVectorZero(), XMMatrixMultiply(s_Model[i], s_World)));
+                    s_Out.partnerBones[i] = { s_P.x, s_P.y, s_P.z };
+                }
+
+                // Sanity: the skeleton must stand where the partner is (else nothing is drawn).
+                const float s_Off = s_Ok ? coop::Distance(s_Out.partnerBones[std::min<size_t>(1, s_Out.partnerBones.size() - 1)], s_Out.partnerFeet) : -1.f;
+
+                if (!s_Ok || s_Off > 3.f) {
+                    s_Why = !s_Ok ? "a bone's parent comes after it" : "the skeleton stands " + std::to_string(s_Off) + " m from the partner";
+                    s_Out.partnerBones.clear();
+                    s_Out.partnerParents.clear();
+                }
+                else
+                    s_Why = "drawn (" + std::to_string(s_Out.partnerBones.size()) + " bones)";
+            }
+        }
     }
 
     s_Out.pulse = m_Now < m_PulseUntil;
@@ -6096,6 +6703,25 @@ std::vector<uint64_t> SdkWorld::NpcsNamedIn(const std::string& p_EventJson, size
     return s_Out;
 }
 
+void SdkWorld::OnOwnShot() {
+    coop::Transform s_Local;
+
+    if (!m_InScene || !GetLocalAvatar(s_Local) || m_NoiseSpots.size() >= 62)
+        return;
+
+    // Where our 47 stands, and what the shot hits (the line of sight: the crosshair is where the
+    // bullet goes, as in the game). An NPC hit is taken by the hit itself.
+    m_NoiseSpots.push_back(s_Local.pos);
+    uint64_t s_Id = 0;
+    coop::Vec3 s_At;
+    std::string s_Label;
+
+    if (PickAimed(s_Id, s_At, s_Label) && s_Id == 0)
+        m_NoiseSpots.push_back(s_At);
+
+    BlackBox::Note("noise", "our 47 fired%s", s_Id == 0 && !s_Label.empty() ? ", the bullet lands by a spot" : "");
+}
+
 std::vector<uint64_t> SdkWorld::TakeNoiseClaims() {
     std::vector<uint64_t> s_Out;
 
@@ -6336,6 +6962,96 @@ void SdkWorld::NoteNpcTable() {
 }
 
 // Test channel. goto <x> <y> <z> [face x y]: our 47 there (facing that point).
+// Test: a real pickup by our 47. "find": the nearest loose item on 47's floor (its id and place, and
+// a spot 0.7 m from it to stand at); "check <id>": whether 47 holds it now.
+std::string SdkWorld::PickupTest(const std::string& p_Arg) {
+    coop::Transform s_Local;
+
+    if (!GetLocalAvatar(s_Local))
+        return "pickup: no 47";
+
+    const auto s_Player = SDK()->GetLocalPlayer();
+    uint64_t s_Want = 0;
+    const bool s_Check = std::sscanf(p_Arg.c_str(), "check %llu", reinterpret_cast<unsigned long long*>(&s_Want)) == 1;
+    const bool s_Bring = p_Arg == "bring";
+    float s_Best = 40.f;
+    uint64_t s_BestId = 0;
+    coop::Vec3 s_At {};
+    std::string s_Name, s_Result = "pickup: " + std::to_string(s_Want) + " not found";
+
+    ForEachItem([&](uint64_t p_Id, ZHM5Item* p_Item, const ZEntityRef& p_Ref) {
+        const std::string s_Title = p_Item->m_pItemConfigDescriptor ? p_Item->m_pItemConfigDescriptor->m_sTitle.c_str() : "?";
+
+        if (s_Check) {
+            if (p_Id == s_Want)
+                s_Result = "pickup: " + s_Title + (s_Player && p_Item->m_pOwner == s_Player.m_entityRef ? " held by 47" : p_Item->m_pOwner ? " held by someone else" : " not held");
+            return;
+        }
+
+        const auto* s_Spatial = p_Ref.QueryInterface<ZSpatialEntity>();
+
+        if (!s_Spatial || p_Item->m_pOwner)
+            return;
+
+        const coop::Transform s_Xf = ToTransform(s_Spatial->GetObjectToWorldMatrix());
+
+        if (!s_Bring && std::fabs(s_Xf.pos.z - s_Local.pos.z) > 1.2f)
+            return;
+
+        if (const float s_D = coop::Distance(s_Xf.pos, s_Local.pos); s_D < s_Best) {
+            s_Best = s_D;
+            s_BestId = p_Id;
+            s_At = s_Xf.pos;
+            s_Name = s_Title;
+        }
+    });
+
+    if (s_Check)
+        return s_Result;
+
+    if (!s_BestId)
+        return "pickup: no loose item on this floor within 40 m";
+
+    // "bring": the item laid on the floor 0.6 m in front of 47 (47's forward is -Y in his own
+    // space), dropped from a little above so it settles.
+    if (s_Bring) {
+        ZEntityRef s_Found;
+
+        ForEachItem([&](uint64_t p_Id, ZHM5Item*, const ZEntityRef& p_Ref) {
+            if (p_Id == s_BestId)
+                s_Found = p_Ref;
+        });
+
+        auto* s_Spatial = s_Found ? s_Found.QueryInterface<ZSpatialEntity>() : nullptr;
+
+        if (!s_Spatial)
+            return "pickup: the item went away";
+
+        const coop::Quat q = s_Local.rot;
+        const coop::Vec3 v { 0.f, -1.f, 0.f };
+        const coop::Vec3 u { q.x, q.y, q.z };
+        const coop::Vec3 t { 2.f * (u.y * v.z - u.z * v.y), 2.f * (u.z * v.x - u.x * v.z), 2.f * (u.x * v.y - u.y * v.x) };
+        const coop::Vec3 s_Fwd { v.x + q.w * t.x + (u.y * t.z - u.z * t.y), v.y + q.w * t.y + (u.z * t.x - u.x * t.z), 0.f };
+        coop::Transform s_Xf = ToTransform(s_Spatial->GetObjectToWorldMatrix());
+        s_Xf.pos = { s_Local.pos.x + s_Fwd.x * 0.6f, s_Local.pos.y + s_Fwd.y * 0.6f, s_Local.pos.z + 0.25f };
+        s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(s_Xf));
+        char s_Text[200];
+        std::snprintf(s_Text, sizeof(s_Text), "pickup: %llu %s brought to %.2f %.2f %.2f", static_cast<unsigned long long>(s_BestId), s_Name.c_str(),
+            s_Xf.pos.x, s_Xf.pos.y, s_Xf.pos.z);
+        return s_Text;
+    }
+
+    // Stand 0.7 m from it on the side 47 comes from, at 47's floor height.
+    coop::Vec3 s_Dir = s_Local.pos - s_At;
+    s_Dir.z = 0.f;
+    const float s_Len = std::sqrt(s_Dir.x * s_Dir.x + s_Dir.y * s_Dir.y);
+    s_Dir = s_Len > 0.01f ? s_Dir * (0.7f / s_Len) : coop::Vec3 { 0.7f, 0.f, 0.f };
+    char s_Text[256];
+    std::snprintf(s_Text, sizeof(s_Text), "pickup: %llu %s at %.2f %.2f %.2f stand %.2f %.2f %.2f", static_cast<unsigned long long>(s_BestId), s_Name.c_str(),
+        s_At.x, s_At.y, s_At.z, s_At.x + s_Dir.x, s_At.y + s_Dir.y, s_Local.pos.z);
+    return s_Text;
+}
+
 std::string SdkWorld::GotoTest(const std::string& p_Arg) {
     float x = 0.f, y = 0.f, z = 0.f, fx = 0.f, fy = 0.f;
     const int s_Read = std::sscanf(p_Arg.c_str(), "%f %f %f %f %f", &x, &y, &z, &fx, &fy);
