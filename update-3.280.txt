@@ -1,13 +1,64 @@
-version 0.14.0
+version 0.15.0
 base https://raw.githubusercontent.com/JordanRodrigues021/hitman-coop/updates/game-3.280/
 file crashpad_handler.exe 980480 9dcf1761ecd69ec49f6dafec1f4a5d8edf7c9999e35fdfbaefb3f9fa34d0b281
 file dinput8.dll 754176 c9d0bbf5fc987272f01818bbae5e4fcdbde6c57d217db6a71c4676c9047f3441
 file discord_game_sdk.dll 3891512 527768710ddb0953fce5eb1700c2566b6451135d76f1d0610b63907cd5ba94c5
 file ResourceLib_HM3.dll 4490752 0cc279ad133985b1a35c05b78edbd3424585670a7e22e06dc5782cc042acf47b
 file ZHMModSDK.dll 25681920 50d45af5d3b6b345f6e6decfb2e0dca2f5f8ee353918bc01f4c03118744817a7
-file mods/HitmanCoop.dll 2093056 4415b9277232e08cf5c0d7d761d25ce4e1cf552a61d9c0f23981987507af7222
-file mods/HitmanCoop.sym 318838 953ec21e5ce8c9a5978f9674ab347f8c30afbd70d59e92927547afdc6ea106b0
+file mods/HitmanCoop.dll 2213376 c7d0560f82dee064a300771621eac77c810a559ae88b909c57d5d997e9cca7cf
+file mods/HitmanCoop.sym 333640 e6bbefb0479b86e2072279331e7fead50dfd59adb6060f2f948f80976298225a
 notes
+HITMAN Co-op 0.15.0
+
+Made for the game's 3.300 update (it runs on 3.290 too; 3.280 still has its own build). Both players
+need 0.15.0: it doesn't connect to 0.14.0 (which updates itself the next time the game starts).
+
+Play with a Steam friend: no codes, no addresses, no VPN
+- Steam invites. Host, then invite a friend from the new Play page (your Steam friends are listed, the ones playing HITMAN first), or from Steam itself (Shift+Tab, right-click a friend, Invite to Game). Taking the invite starts their game if it isn't running and joins yours.
+- "Join Game" works from the Steam friends list on anyone who is hosting.
+- The game's traffic goes through Steam: directly between your PCs when it can, through Valve's relays when it can't. Nothing to install, no ports to open. Only Steam friends can come in, and only while you host.
+- Join codes, Tailscale and IP addresses all still work, side by side (Epic players use those).
+
+A new CO-OP window, made to sit beside the game's own menus
+- Opens with F2, anywhere: in a mission or in the game's menus, with the mouse free. F2 again closes it. (The key can be changed under Controls; the mod loader's ~ menu still works.)
+- A side menu in the game's style (Play, Chat, Mission, Settings, Controls, About), sharp dark panels, the game's spaced capitals and its red.
+- Play: big HOST and JOIN tiles, your Steam friends with Invite and Join buttons, a waiting screen with the join code large and clear, and a card for your partner (where they are, ping, how you're connected, how in step your two games are).
+- Notifications are cards in the game's style, sliding in under the objectives.
+- Your partner's name tag is a plate with their name in capitals, how far they are, and a floor up or down.
+
+Fixed
+- The game 3.300 update switched co-op off ("this build is for game 3.290"). The mod's game patches were checked one by one against 3.300; the one IOI's update moved was found again.
+- A crash on Restart Mission on game 3.300 (the guest's or the host's game went down as the mission came back): the guard that stops it had lost its place in the update.
+- Your partner glided around in one standing pose (no walking, running or crouching) since 0.14.0: the new NPC pins were wrongly applied to the partner too.
+- Guards stuck "suspicious", "searching" or "in combat" for the rest of the mission: an alert the partner's game raised here was never let down, and was then told back to them as ours, so both games kept each other's guards up. Raised levels now come down when the partner's alert ends, and are never told back.
+- "The target randomly got eliminated": an NPC the partner's game runs that only read as dead here for a moment was reported as killed, and the partner's game killed it. A death is now told only by the game that runs that NPC, or where the game itself reported the kill, and only once it has stood a moment (a knock-out isn't told as a death any more).
+- NPCs changing hands by the hundred as you walked around together, each restarting its routine ("NPCs jumping around"): the host now keeps every NPC within 40 m of its 47; the partner's game only runs NPCs near them and away from the host.
+- NPCs let go of (and walking their own way) for being a few metres off where the partner has them: the pose pins already draw them in the right place; they are only let go when really lost (10 m), for longer each time.
+- No partner at all in missions that start with no NPCs (Hawke's Bay), and a log line every frame while it looked.
+- Items taken and put back in a loop (thousands of times in a Dubai session): your own loadout item and the copy of your partner's same item went by one id.
+- The partner's takedown victim wasn't posed in some takedowns (the check expected the two poses to look alike, mid-takedown they never do).
+- Walking past an NPC counted as grabbing it: it was held still in your partner's game and passed between the games.
+- Killing an NPC your partner had knocked out didn't kill it in their game: it stayed knocked out and could wake up.
+- Chat stopped scrolling to new messages once the log was full.
+- Your partner's gunshots made no noise in your game: NPCs by the shot or where the bullet landed didn't come to look (Sniper Assassin distractions). They hear it now, as they do a thrown item. Reported on Discord.
+- The ping shown was up to double the real one (it counted the time your partner's game waited before answering). It shows the link's own round trip now; the waiting is still allowed for where it matters, in how smoothly NPCs and your partner move. Reported on Discord.
+- Notifications broke words across lines, a burst of them filled the screen, and long ones vanished before you could read them. Now at most four at a time, and long ones stay longer.
+- Messages that talked about the mod's insides ("stand-in", "the game crashes with a suit", "actor template") are written for players now, and point to the F2 key.
+- The Freelancer safehouse has no co-op: it says so now, instead of looking broken.
+
+Your partner in Instinct
+- Hold Instinct and your partner shows like a target does, wherever they are: through walls, floors and crowds. Each of you sees the other. (Settings > "Show my partner in Instinct" turns it off.)
+- Your partner's colour is purple everywhere by default: their marker, their dot on the radar, their name in the CO-OP window.
+- The radar and the partner's marker are smaller and quieter, so they sit in the game's HUD instead of over it.
+- Your partner glows purple in the game's own Instinct, exactly like its targets glow red: only while Instinct is on, through walls, at any distance. The game's spare "allies" Instinct colour is set to the partner colour when a mission loads. Where that isn't possible, the mod draws a purple silhouette instead. Instinct set to toggle in your game options? Tick it under Settings.
+- The partner's marker is a slim chevron that breathes, with a soft ring and their name in fine capitals; off screen, a matching chevron on the edge points the way.
+
+Easier to use
+- A friend starts hosting? You're told, with the key to join them.
+- Steam friends you've played co-op with are listed first ("played together").
+- The CO-OP window opens on the page you left it on; Enter joins from the code box; chat and quick messages in the new look.
+
+
 HITMAN Co-op 0.14.0
 
 A milestone release: everything from the 0.13.9x betas below, plus this. Both players need 0.14.0
