@@ -1,3 +1,7 @@
+# HITMAN Co-op by Jordan Rodrigues. Official: https://github.com/JordanRodrigues021/hitman-coop
+# Copyright (C) 2026 Jordan Rodrigues. GPL-3.0 with additional terms, see LICENSE: keep this notice and
+# the author credit, and don't publish a changed copy as your own work or under the HITMAN Co-op name.
+
 # Screenshot for the game tests: one process's main window (PrintWindow, works when covered) or the
 # whole primary screen, saved as a PNG at most -MaxWidth pixels wide.
 #   shot.ps1 -Out a.png [-Process HITMAN3] [-Screen] [-MaxWidth 1280]

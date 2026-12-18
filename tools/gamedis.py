@@ -1,3 +1,7 @@
+# HITMAN Co-op by Jordan Rodrigues. Official: https://github.com/JordanRodrigues021/hitman-coop
+# Copyright (C) 2026 Jordan Rodrigues. GPL-3.0 with additional terms, see LICENSE: keep this notice and
+# the author credit, and don't publish a changed copy as your own work or under the HITMAN Co-op name.
+
 """Disassemble the game around an address from a crash report (HITMAN3.exe+0x...).
 
   python tools/gamedis.py <HITMAN3.exe> func 0x174eb05          the whole function holding it

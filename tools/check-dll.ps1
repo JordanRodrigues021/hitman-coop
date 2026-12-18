@@ -1,3 +1,7 @@
+# HITMAN Co-op by Jordan Rodrigues. Official: https://github.com/JordanRodrigues021/hitman-coop
+# Copyright (C) 2026 Jordan Rodrigues. GPL-3.0 with additional terms, see LICENSE: keep this notice and
+# the author credit, and don't publish a changed copy as your own work or under the HITMAN Co-op name.
+
 # Checks that the built HitmanCoop.dll will load next to the shipped ZHMModSDK, without the game:
 # - it exports the three functions the SDK's mod loader looks up,
 # - every symbol it imports from ZHMModSDK.dll is exported by the ZHMModSDK.dll players get,

@@ -1,3 +1,7 @@
+// HITMAN Co-op by Jordan Rodrigues. Official: https://github.com/JordanRodrigues021/hitman-coop
+// Copyright (C) 2026 Jordan Rodrigues. GPL-3.0 with additional terms, see LICENSE: keep this notice and
+// the author credit, and don't publish a changed copy as your own work or under the HITMAN Co-op name.
+
 // Everything HITMAN Co-op draws: the overlay over the game (name tag, marks, radar, compass, HUD,
 // notifications, countdown, mission summary) and the CO-OP window. Render thread; what it shows of
 // the game thread's state is copied under m_StatusMutex.

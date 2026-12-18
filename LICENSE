@@ -1,15 +1,57 @@
 HITMAN Co-op
 Copyright (C) 2026 Jordan Rodrigues
+Official home: https://github.com/JordanRodrigues021/hitman-coop
+Community: https://discord.gg/rQeHdpbKUp
 
-This program is free software: you can redistribute it and/or modify
-it under the terms of the GNU General Public License as published by
-the Free Software Foundation, either version 3 of the License, or
-(at your option) any later version.
+HITMAN Co-op is free software: you can redistribute it and/or modify it under the terms of the
+GNU General Public License version 3 as published by the Free Software Foundation (the full text
+is below), together with the ADDITIONAL TERMS that follow, which section 7 of that License allows.
 
-This program is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-GNU General Public License for more details.
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
+even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+General Public License for more details.
+
+
+ADDITIONAL TERMS (GNU GPL version 3, section 7)
+
+These terms apply to HITMAN Co-op and to every copy, part and modified version of it, in source or
+binary form. They are part of the licence of this program: anyone who conveys it, changed or not,
+must pass them on with it.
+
+1. Keep the author credit (section 7(b)).
+   You must keep, unchanged, the copyright notice above, the notice at the top of every source
+   file, and the credit "HITMAN Co-op by Jordan Rodrigues" wherever the program shows it (its
+   About page, its setup and its documentation). A modified version must also say, in those same
+   places, that it is based on HITMAN Co-op by Jordan Rodrigues, with a link to the official home
+   above.
+
+2. Don't pass it off as yours (section 7(c)).
+   You may not present HITMAN Co-op, or any version made from it, as your own work or as the work
+   of anyone other than Jordan Rodrigues. A modified version must be marked clearly as different
+   from the original: it must carry a different name, and must state that it is not the official
+   HITMAN Co-op and is not made, supported or endorsed by Jordan Rodrigues.
+
+3. The name and branding are not licensed (section 7(e)).
+   This licence grants no right to use the names "HITMAN Co-op" or "HitmanCoop", the mod's logo
+   or artwork, or the name "Jordan Rodrigues" to name, promote or endorse another mod, fork, build,
+   server or service, other than to state truthfully that it is based on HITMAN Co-op, as term 1
+   requires.
+
+4. Official releases (section 7(c)).
+   Only the builds published at the official home above (its GitHub releases and its signed update
+   channel) are official HITMAN Co-op releases. A modified version must not claim to be an
+   official release, or to be signed, approved or updated by Jordan Rodrigues.
+
+Why these terms exist: HITMAN Co-op already has one active community, on the Discord above, where
+players get help, report bugs and test new builds. Re-uploads and renamed copies split that
+community, send players to builds that nobody supports, and stop players on different copies from
+playing together (both players need the same version). One name and one official place to get it
+keep everything streamlined: one download, one update channel, one place to report a bug.
+
+Want to help? You are welcome to. Open an issue or a pull request on the official repository (a
+GitHub fork made to send a pull request is fine), or post in the Discord. Good changes go into the
+official mod, with credit, for everyone.
+
 
                     GNU GENERAL PUBLIC LICENSE
                        Version 3, 29 June 2007

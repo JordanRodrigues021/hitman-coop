@@ -1,4 +1,8 @@
-﻿# HITMAN Co-op installer. Installs the ZHMModSDK mod loader (if needed) and the HitmanCoop mod
+﻿# HITMAN Co-op by Jordan Rodrigues. Official: https://github.com/JordanRodrigues021/hitman-coop
+# Copyright (C) 2026 Jordan Rodrigues. GPL-3.0 with additional terms, see LICENSE: keep this notice and
+# the author credit, and don't publish a changed copy as your own work or under the HITMAN Co-op name.
+
+# HITMAN Co-op installer. Installs the ZHMModSDK mod loader (if needed) and the HitmanCoop mod
 # into a HITMAN World of Assassination install, and can undo it again.
 #
 #   installer.ps1                  find the game and install

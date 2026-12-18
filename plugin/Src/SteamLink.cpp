@@ -1,3 +1,7 @@
+// HITMAN Co-op by Jordan Rodrigues. Official: https://github.com/JordanRodrigues021/hitman-coop
+// Copyright (C) 2026 Jordan Rodrigues. GPL-3.0 with additional terms, see LICENSE: keep this notice and
+// the author credit, and don't publish a changed copy as your own work or under the HITMAN Co-op name.
+
 // Co-op through Steam (see SteamLink.h). The game's steam_api64.dll is used through its exported
 // flat API ("SteamAPI_<Interface>_<Method>(self, ...)"); interface accessors are found by their
 // name's prefix, so a newer Steam library with other interface versions still works.

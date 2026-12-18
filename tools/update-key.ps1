@@ -1,3 +1,7 @@
+# HITMAN Co-op by Jordan Rodrigues. Official: https://github.com/JordanRodrigues021/hitman-coop
+# Copyright (C) 2026 Jordan Rodrigues. GPL-3.0 with additional terms, see LICENSE: keep this notice and
+# the author credit, and don't publish a changed copy as your own work or under the HITMAN Co-op name.
+
 # The key that signs the self-updater's update.txt (ECDSA P-256). The mod only takes an update whose
 # update.txt is signed with it (plugin/Src/UpdateKey.h has the public half), so nobody who gets at
 # the GitHub repo or its file server can push files into players' games.

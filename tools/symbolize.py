@@ -1,3 +1,7 @@
+# HITMAN Co-op by Jordan Rodrigues. Official: https://github.com/JordanRodrigues021/hitman-coop
+# Copyright (C) 2026 Jordan Rodrigues. GPL-3.0 with additional terms, see LICENSE: keep this notice and
+# the author credit, and don't publish a changed copy as your own work or under the HITMAN Co-op name.
+
 """Turn "hitmancoop.dll+0x8f9db" style addresses from a crash report into function names.
 
   python tools/symbolize.py <HitmanCoop.dll> <HitmanCoop.pdb> 0x8f9db [0x...]

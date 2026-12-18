@@ -1,3 +1,7 @@
+# HITMAN Co-op by Jordan Rodrigues. Official: https://github.com/JordanRodrigues021/hitman-coop
+# Copyright (C) 2026 Jordan Rodrigues. GPL-3.0 with additional terms, see LICENSE: keep this notice and
+# the author credit, and don't publish a changed copy as your own work or under the HITMAN Co-op name.
+
 # Downloads the pinned ZHMModSDK release files from the SDK's official GitHub releases, and the
 # DirectX-Headers the SDK's headers include, checks their SHA-256, and extracts them under _deps\.
 # Used by the build and by CI.

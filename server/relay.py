@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# HITMAN Co-op by Jordan Rodrigues. Official: https://github.com/JordanRodrigues021/hitman-coop
+# Copyright (C) 2026 Jordan Rodrigues. GPL-3.0 with additional terms, see LICENSE: keep this notice and
+# the author credit, and don't publish a changed copy as your own work or under the HITMAN Co-op name.
+
 """HITMAN Co-op relay server. Created by Jordan Rodrigues.
 
 Lets two players connect with a short join code instead of an IP address, through any router or

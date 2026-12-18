@@ -1,4 +1,8 @@
 #!/bin/sh
+# HITMAN Co-op by Jordan Rodrigues. Official: https://github.com/JordanRodrigues021/hitman-coop
+# Copyright (C) 2026 Jordan Rodrigues. GPL-3.0 with additional terms, see LICENSE: keep this notice and
+# the author credit, and don't publish a changed copy as your own work or under the HITMAN Co-op name.
+
 # Installs the HITMAN Co-op relay server (created by Jordan Rodrigues) as a systemd service on a
 # Linux server with a public IP address (any small VPS works: 1 CPU, 512 MB RAM is plenty).
 #

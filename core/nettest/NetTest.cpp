@@ -1,3 +1,7 @@
+// HITMAN Co-op by Jordan Rodrigues. Official: https://github.com/JordanRodrigues021/hitman-coop
+// Copyright (C) 2026 Jordan Rodrigues. GPL-3.0 with additional terms, see LICENSE: keep this notice and
+// the author credit, and don't publish a changed copy as your own work or under the HITMAN Co-op name.
+
 // HitmanCoop-NetTest: checks that two PCs can reach each other before anyone starts the game.
 // It runs the mod's real session and networking code against a fake mission (the same one the
 // core tests use): the host's 47 walks a circle, NPCs walk theirs, and the friend kills one NPC.

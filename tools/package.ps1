@@ -1,3 +1,7 @@
+# HITMAN Co-op by Jordan Rodrigues. Official: https://github.com/JordanRodrigues021/hitman-coop
+# Copyright (C) 2026 Jordan Rodrigues. GPL-3.0 with additional terms, see LICENSE: keep this notice and
+# the author credit, and don't publish a changed copy as your own work or under the HITMAN Co-op name.
+
 # Assembles the player downloads, one installer for every game version HITMAN Co-op supports:
 #   files\        the build for the current game (3.290.x): _build, ZHMModSDK 4.2.1's loader
 #   files-3.280\  the build for game 3.280.x: _build-3280 (-DCOOP_SDK=4.1.1), ZHMModSDK 4.1.1's loader

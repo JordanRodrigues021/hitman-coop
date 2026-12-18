@@ -8,7 +8,7 @@ IO Interactive A/S or any publisher or platform holder. "HITMAN", "HITMAN World 
 only to say which game this mod works with. No game files or assets are included in this project.
 
 **Use at your own risk.** The software is provided "as is", without warranty of any kind, express or
-implied, as set out in the GNU General Public License v3.0 (see [LICENSE](LICENSE)). The mod changes
+implied, as set out in the GNU General Public License v3.0 and its additional terms (see [LICENSE](LICENSE)). The mod changes
 how the game runs while it is running (in memory) and loads through a third-party mod loader. Game
 updates, other mods or your system may make it misbehave. Keep backups of anything you care about.
 

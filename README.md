@@ -19,6 +19,14 @@ out a target at the same moment.
 
 It's free, it's open source, and I keep updating it.
 
+> **This is the official HITMAN Co-op.** It already has an active community on the
+> [Discord](https://discord.gg/rQeHdpbKUp), where players get help, report bugs and test new builds.
+> Official builds come only from this repository's [releases](../../releases) and the mod's own signed
+> updates. Please don't re-upload it or publish renamed copies: they split the community, send players
+> to builds nobody supports, and players on different copies can't play together. Want to change
+> something? Send a pull request or post in the Discord, and it goes into the mod for everyone, with
+> credit. See [CONTRIBUTING.md](CONTRIBUTING.md) and the licence's additional terms in [LICENSE](LICENSE).
+
 ## 0.15.0: made for game 3.300, with Steam invites
 
 **[Download 0.15.0](../../releases/latest)**. Both players need it (it doesn't connect to 0.14.0). If
@@ -395,4 +403,9 @@ Made by Jordan Rodrigues, with a lot of help from the people above. Full credits
 [CREDITS.md](CREDITS.md). It's built on [ZHMModSDK](https://github.com/OrfeasZ/ZHMModSDK) by
 OrfeasZ and contributors.
 
-Licensed under the GPL-3.0, see [LICENSE](LICENSE).
+Licensed under the GPL-3.0 **with additional terms** (allowed by its section 7), see [LICENSE](LICENSE).
+In short: you must keep the credit "HITMAN Co-op by Jordan Rodrigues" and the notices in the source
+files; you can't present the mod or a changed copy of it as your own; a changed copy must have a
+different name and say it isn't the official HITMAN Co-op; and the name "HITMAN Co-op" and its branding
+aren't licensed to anyone else. The reason is simple: there's already one community for this mod, and
+one name and one official download keep everything streamlined for the players.

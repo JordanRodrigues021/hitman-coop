@@ -1,3 +1,7 @@
+# HITMAN Co-op by Jordan Rodrigues. Official: https://github.com/JordanRodrigues021/hitman-coop
+# Copyright (C) 2026 Jordan Rodrigues. GPL-3.0 with additional terms, see LICENSE: keep this notice and
+# the author credit, and don't publish a changed copy as your own work or under the HITMAN Co-op name.
+
 # Checks a packaged release: the mod DLL and connection test inside the zip and inside the setup
 # exe's embedded payload are the ones just built, and say the version; the .sha256 files match;
 # update.txt names this version and the updates branch, and every file it lists is the

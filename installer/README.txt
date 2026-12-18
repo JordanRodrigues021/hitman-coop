@@ -218,5 +218,8 @@ UNINSTALL
   as it was: the mod removed, a mod loader we added removed (kept if other mods
   need it), one we replaced restored, the game's settings file as it was.
 
-HITMAN Co-op is (c) 2026 Jordan Rodrigues, free software under the GPL v3.
+HITMAN Co-op is (c) 2026 Jordan Rodrigues, free software under the GPL v3 with
+additional terms (see licenses\HitmanCoop-LICENSE.txt): keep the credit, don't
+publish it or a changed copy as your own or under the HITMAN Co-op name.
+Official builds come only from https://github.com/JordanRodrigues021/hitman-coop
 It uses ZHMModSDK by OrfeasZ. Licenses are in the licenses folder.

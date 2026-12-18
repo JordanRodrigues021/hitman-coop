@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# HITMAN Co-op by Jordan Rodrigues. Official: https://github.com/JordanRodrigues021/hitman-coop
+# Copyright (C) 2026 Jordan Rodrigues. GPL-3.0 with additional terms, see LICENSE: keep this notice and
+# the author credit, and don't publish a changed copy as your own work or under the HITMAN Co-op name.
+
 """HITMAN Co-op in-game tests: drives the real game through the mod's test channel, with the test
 bot (HitmanCoop-NetTest.exe bot) as the partner and a local relay, and writes what it saw.
 
