@@ -6,10 +6,15 @@
 #include "CoopText.h"
 #include "SteamLink.h"
 #include "CrashTrace.h"
+#include "EngineCalls.h"
+#include "Freelancer.h"
+#include "RagdollMover.h"
+#include "coop/Recorder.h"
 #include "BlackBox.h"
 #include "GameTweaks.h"
 #include "WorldScript.h"
 #include "CrashGuards.h"
+#include "OwnEntities.h"
 #include "GamePause.h"
 #include "Log.h"
 #include "PoseHook.h"
@@ -25,6 +30,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <utility>
 #include <thread>
 #include <vector>
 
@@ -140,11 +146,14 @@ void HitmanCoop::LogPerf(double p_Now, double p_FrameGap, double p_ModMs) {
             s_Pins.aligned, s_Pins.unusable,
             s_Pins.layout == 0 ? ", world matrix not recognised yet" : PoseHook::PinsOn() ? "" : ", switched off");
 
+    const BlackBox::Slowest s_Slowest = BlackBox::TakeSlowest();
+
     if (CoopLog::On(coop::LogLevel::Info) && w.frames > 0)
         CoopLog::Fmt(coop::LogLevel::Info, "perf",
-            "%.0f fps (frames %.1f ms on average, the slowest %.0f ms), the mod %.2f ms a frame (the slowest %.1f ms)%s | in a mission: %s, "
+            "%.0f fps (frames %.1f ms on average, the slowest %.0f ms), the mod %.2f ms a frame (the slowest %.1f ms: %s %.1f)%s | in a mission: %s, "
             "%zu puppets, their AI skipped %u times%s%s",
             w.frames / s_Span, w.frameSum / w.frames * 1000.0, w.frameMax * 1000.0, w.modSum / w.frames, w.modMax,
+            s_Slowest.section, s_Slowest.ms,
             m_SlowMode ? ", slow-PC mode" : "", m_World.IsInScene() ? "yes" : "no", s_Puppets, s_SkippedNow,
             s_Puppets > 0 && s_SkippedNow == 0 ? " (PUPPETS' AI ISN'T BEING SKIPPED: they run their own AI against the partner's positions)" : "",
             s_PinText);
@@ -280,6 +289,7 @@ void HitmanCoop::SaveBugReport(const std::string& p_Diagnostics) {
 HitmanCoop::~HitmanCoop() {
     PoseHook::Uninstall();
     CrashGuards::Uninstall();
+    OwnEntities::Uninstall();
 
     if (m_FrameUpdateRegistered) {
         const ZMemberDelegate<HitmanCoop, void(const SGameUpdateEvent&)> s_Delegate(this, &HitmanCoop::OnFrameUpdate);
@@ -298,6 +308,9 @@ void HitmanCoop::Init() {
     m_TailscaleAddress = coop::LocalTailscaleAddress();
     LoadSettings();
     const int s_Patches = CrashGuards::Install();
+    OwnEntities::Install();
+    RagdollMover::Install();
+    EngineCalls::Install();
     Logger::Info("[HitmanCoop] Game patches applied: {} of {} ({}).", s_Patches, CrashGuards::Count(), CrashGuards::Report());
 
     Hooks::ZEntitySceneContext_LoadScene->AddDetour(this, &HitmanCoop::OnLoadScene);
@@ -307,6 +320,7 @@ void HitmanCoop::Init() {
     Hooks::ZActor_SetOutfit->AddDetour(this, &HitmanCoop::OnActorSetOutfit);
     Hooks::ZKnowledge_SetGameTension->AddDetour(this, &HitmanCoop::OnSetGameTension);
     Hooks::ZAchievementManagerSimple_OnEventSent->AddDetour(this, &HitmanCoop::OnEventSent);
+    Hooks::ZEvergreenCampaignManager_OnGenerate->AddDetour(this, &HitmanCoop::OnCampaignMade);
     Hooks::ZLevelManager_SetGameState->AddDetour(this, &HitmanCoop::OnSetGameState);
     Hooks::ZGameUIManagerEntity_TryOpenMenu->AddDetour(this, &HitmanCoop::OnTryOpenMenu);
     Hooks::ZApplicationEngineWin32_OnMainWindowActivated->AddDetour(this, &HitmanCoop::OnWindowActivated);
@@ -417,6 +431,10 @@ void HitmanCoop::WriteLogHeader(int p_Patches) {
     }
 
     CoopLog::Fmt(LogLevel::Info, "start", "game patches: %d of %d (%s)", p_Patches, CrashGuards::Count(), CrashGuards::Report().c_str());
+    CoopLog::Fmt(OwnEntities::Installed() ? LogLevel::Info : LogLevel::Warn, "start", "the mod's entities: %s",
+        OwnEntities::Installed() ? "deleted with the mission's" : "left behind (ClearScene not as expected), another map may close the game");
+    CoopLog::Fmt(LogLevel::Info, "start", "bodies: ragdoll mover %s", RagdollMover::State().c_str());
+    CoopLog::Fmt(EngineCalls::State().find("MISSING") == std::string::npos ? LogLevel::Info : LogLevel::Warn, "start", "engine functions: %s", EngineCalls::State().c_str());
     // The game's own settings file, as the setup tuned it (made again here after a game update).
     CoopLog::Fmt(LogLevel::Info, "start", "game files: %s", GameTweaks::CheckAndHeal(s_Game).c_str());
     CoopLog::Fmt(LogLevel::Info, "start", "crash reports: %zu of the mod's functions can be named%s, a crash dump is %s", CrashTrace::SymbolCount(),
@@ -483,12 +501,11 @@ void HitmanCoop::OnEngineInitialized() {
     // Checked once the engine is up: some of these (the type registry) only exist from then on.
     m_Unsupported = MissingEngineParts();
 
-    // A build made for another game version finds every function but reads NPCs, 47 and items at
-    // the wrong places (players on 3.280 crashed with the 3.290 build the moment the partner's
-    // stand-in appeared). An unknown version isn't held against it.
+    // Another game version may have every function and still keep NPCs, 47 and items elsewhere:
+    // reading those is a crash. An unknown version isn't held against it.
     if (!m_AnyGameVersion && m_GameVersion != "unknown" && !GameSupported(m_GameVersion))
-        m_WrongGame = "This HITMAN Co-op build is for game " + std::string(c_GameTarget) + ".x, and this game is " + m_GameVersion +
-            ". Co-op stays off so nothing can break: get the HITMAN Co-op build for your game version, or update the game.";
+        m_WrongGame = "This HITMAN Co-op build is for game " + std::string(c_GameTarget) + ", and this game is " + m_GameVersion +
+            ". Co-op stays off so nothing can break: update the game, or if it is the newer one, wait for the HITMAN Co-op update.";
 
     if (!m_WrongGame.empty() && m_Unsupported.empty())
         m_Unsupported = "the build for this game version";
@@ -590,6 +607,9 @@ void HitmanCoop::LoadSettings() {
 
     m_Port = static_cast<int>(GetSettingInt("general", "port", coop::kDefaultPort));
     m_FollowHost = GetSettingBool("general", "follow_host_mission", true);
+    m_SameCampaign = GetSettingBool("freelancer", "same_campaign_as_host", false);
+    m_OwnLoot = GetSettingBool("freelancer", "own_loot", true);
+    m_PartnerTargets = GetSettingBool("freelancer", "show_partner_targets", true);
     m_CorrectNpcs = GetSettingBool("npcs", "correct_drift", true);
     m_LocalBubble = static_cast<float>(GetSettingDouble("npcs", "local_bubble_metres", 25.0));
 
@@ -606,6 +626,8 @@ void HitmanCoop::LoadSettings() {
         m_LogLevel = static_cast<int>(s_Level);
 
     m_LogAddresses = GetSettingBool("log", "show_addresses", false);
+    m_ShowDebug = GetSettingBool("log", "sync_details", false);
+    m_RecordSessions = GetSettingBool("log", "record_sessions", false);
     CoopLog::SetLevel(static_cast<coop::LogLevel>(m_LogLevel));
     CoopLog::SetShowAddresses(m_LogAddresses);
     // Only to test an update from another place. Normally the repo's updates branch (GitHub's raw
@@ -613,7 +635,7 @@ void HitmanCoop::LoadSettings() {
     // file server GitHub sends release downloads to never answered, and Windows' HTTP always took it.
     // The separate builds (for older game versions) have their own update file, so they never
     // update themselves to the build for another game version.
-    m_UpdateUrl = GetSetting("general", "update_url", "https://raw.githubusercontent.com/JordanRodrigues021/hitman-coop/updates/" + UpdateFileFor(m_GameVersion))
+    m_UpdateUrl = GetSetting("general", "update_url", "https://raw.githubusercontent.com/JordanRodrigues021/hitman-coop/updates/update.txt")
                       .c_str();
     m_ShowToasts = GetSettingBool("general", "show_notifications", true);
     m_ShowHud = GetSettingBool("general", "show_hud", true);
@@ -725,6 +747,9 @@ void HitmanCoop::ApplySettings() {
     m_PauseTogetherSetting = m_PauseTogether;
     m_AutoReconnectSetting = m_AutoReconnect;
     m_FollowHostSetting = m_FollowHost;
+    m_SameCampaignSetting = m_SameCampaign;
+    m_OwnLootSetting = m_OwnLoot;
+    m_PartnerTargetsSetting = m_PartnerTargets;
     m_CorrectNpcsSetting = m_CorrectNpcs;
     m_LocalBubbleSetting = m_LocalBubble;
     m_SoundsSetting = m_Sounds;
@@ -760,6 +785,9 @@ void HitmanCoop::SaveSettings() {
     SetSetting("general", "coop_server", m_RelayBuffer);
     SetSettingInt("general", "port", m_Port);
     SetSettingBool("general", "follow_host_mission", m_FollowHost);
+    SetSettingBool("freelancer", "same_campaign_as_host", m_SameCampaign);
+    SetSettingBool("freelancer", "own_loot", m_OwnLoot);
+    SetSettingBool("freelancer", "show_partner_targets", m_PartnerTargets);
     SetSettingBool("npcs", "correct_drift", m_CorrectNpcs);
     SetSettingDouble("npcs", "local_bubble_metres", m_LocalBubble);
     SetSettingBool("general", "show_notifications", m_ShowToasts);
@@ -783,6 +811,8 @@ void HitmanCoop::SaveSettings() {
         SetSetting("log", "level", s_Level);
     }
     SetSettingBool("log", "show_addresses", m_LogAddresses);
+    SetSettingBool("log", "sync_details", m_ShowDebug);
+    SetSettingBool("log", "record_sessions", m_RecordSessions);
     SetSettingBool("general", "show_marks", m_ShowMarks);
     SetSettingBool("general", "pause_together", m_PauseTogether);
     SetSettingBool("general", "auto_reconnect", m_AutoReconnect);
@@ -921,6 +951,10 @@ void HitmanCoop::UpdateHotkeys(double p_Now) {
             m_ToggleHudAsked = true;
         else if (s_Action == Action::ToggleRadar)
             m_ToggleRadarAsked = true;
+        else if (s_Action == Action::ToggleDebug) {
+            m_ShowDebug = !m_ShowDebug;
+            m_SaveRequested = true;
+        }
         else if (s_Action == Action::OpenWindow)
             m_OpenWindowAsked = true;
         else if (s_Action == Action::HideOverlay) {
@@ -1001,8 +1035,8 @@ void HitmanCoop::MarkAimed(double p_Now) {
 bool HitmanCoop::OnTeamEvent(const std::string& p_Name, const std::string& p_Json) {
     const double s_Now = Now();
     const std::string& s_Partner = m_FrameStatus.peerName.empty() ? std::string("Your partner") : m_FrameStatus.peerName;
-    const std::string s_ReadyKey = Hotkeys::Name(Hotkeys::Get(Hotkeys::Action::ReadyCheck));
-    const std::string s_RegroupKey = Hotkeys::Name(Hotkeys::Get(Hotkeys::Action::Regroup));
+    const std::string s_ReadyKey = Hotkeys::Shown(Hotkeys::Get(Hotkeys::Action::ReadyCheck));
+    const std::string s_RegroupKey = Hotkeys::Shown(Hotkeys::Get(Hotkeys::Action::Regroup));
 
     if (p_Name == "Coop_ReadyCheck") {
         m_PartnerAskedReadyAt = s_Now;
@@ -1246,10 +1280,11 @@ void HitmanCoop::ShowDebrief() {
         m_Summary.theirsKnown = s_Status.peerStateKnown;
         m_Summary.partner = s_Status.peerName;
         m_Summary.silentAssassin = s_Broken;
+        m_Summary.rated = m_Rated;
 
         if (s_Status.synced) {
             ++m_Record.missions;
-            m_Record.silentAssassins += s_Broken.empty() ? 1 : 0;
+            m_Record.silentAssassins += m_Rated && s_Broken.empty() ? 1 : 0;
             m_Record.kills += s_Ours.kills;
             m_Record.targets += s_Ours.targets;
             m_Record.knockouts += s_Ours.knockouts;
@@ -1268,9 +1303,12 @@ void HitmanCoop::ShowDebrief() {
             s_Theirs.kills, s_Theirs.targets, s_Theirs.knockouts, s_Theirs.spotted);
         m_World.NotifyAs(SdkWorld::ToastKind::Partner, s_Line);
 
-        const std::string s_Broken = coop::GameEvents::SilentAssassinBroken(m_Tally.State(), s_Status.peerState);
-        m_World.NotifyAs(SdkWorld::ToastKind::Partner, s_Broken.empty() ? "Team Silent Assassin: kept, as far as co-op can tell." :
-            "Team Silent Assassin: lost (" + s_Broken + ").");
+
+        if (m_Rated) {
+            const std::string s_Broken = coop::GameEvents::SilentAssassinBroken(m_Tally.State(), s_Status.peerState);
+            m_World.NotifyAs(SdkWorld::ToastKind::Partner, s_Broken.empty() ? "Team Silent Assassin: kept, as far as co-op can tell." :
+                "Team Silent Assassin: lost (" + s_Broken + ").");
+        }
     }
 }
 
@@ -1452,6 +1490,11 @@ void HitmanCoop::ProcessCommands(double p_Now) {
         s_Config.gameVersion = m_GameVersion;
 
         m_Session = std::make_unique<coop::Session>(m_World, s_Config);
+
+        if (m_OwnCampaign)
+            m_Session->SetFreelancer(*m_OwnCampaign);
+
+        m_Session->SetFreelancerPlan(m_Book.Plan());
         m_Relay.reset();
         m_RelayCodeShown = m_RelayFailShown = false;
         std::string s_Error;
@@ -1487,7 +1530,7 @@ void HitmanCoop::ProcessCommands(double p_Now) {
             }
 
             // And Steam friends, through Steam (invites, Join Game), on a Steam copy.
-            m_Session->Host(std::make_unique<coop::MultiSocket>(std::move(s_Udp), std::move(s_Relay), SteamLink::OpenSocket()));
+            m_Session->Host(Recorded(std::make_unique<coop::MultiSocket>(std::move(s_Udp), std::move(s_Relay), SteamLink::OpenSocket()), "host"));
         }
         else {
             std::string s_Code;
@@ -1539,9 +1582,43 @@ void HitmanCoop::ProcessCommands(double p_Now) {
                 continue;
             }
 
-            m_Session->Join(std::move(s_Socket), s_Host, p_Now);
+            m_Session->Join(Recorded(std::move(s_Socket), "client"), s_Host, p_Now);
         }
     }
+}
+
+// With the setting on, everything the session sends and receives is also written to a file, for working
+// out afterwards what went wrong (coop_lab replay). The newest five are kept. It holds what the
+// partner's game told ours, names and chat too, and stays on this PC.
+std::unique_ptr<coop::IDatagramSocket> HitmanCoop::Recorded(std::unique_ptr<coop::IDatagramSocket> p_Socket, const char* p_Role) {
+    namespace fs = std::filesystem;
+
+    if (!m_RecordSessions || !p_Socket)
+        return p_Socket;
+
+    std::error_code s_Error;
+    const fs::path s_Folder = fs::path(ModsFolder()) / "HitmanCoop-recordings";
+    fs::create_directories(s_Folder, s_Error);
+    std::vector<fs::path> s_Old;
+
+    for (const auto& s_Entry : fs::directory_iterator(s_Folder, s_Error))
+        if (s_Entry.path().extension() == ".hcrec")
+            s_Old.push_back(s_Entry.path());
+
+    std::sort(s_Old.begin(), s_Old.end()); // (named by date: oldest first)
+
+    for (size_t i = 0; i + 5 <= s_Old.size(); ++i)
+        fs::remove(s_Old[i], s_Error);
+
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    char s_Name[64];
+    std::snprintf(s_Name, sizeof(s_Name), "%04u%02u%02u-%02u%02u%02u-%s.hcrec", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, p_Role);
+    auto s_Recording = std::make_unique<coop::RecordingSocket>(std::move(p_Socket), (s_Folder / s_Name).string(),
+        std::string(p_Role) + ", HITMAN Co-op " + c_ModVersion + ", protocol " + std::to_string(coop::kProtocolVersion), [this] { return Now(); });
+    m_World.Notify(s_Recording->Recording() ? std::string("Recording this session to HitmanCoop-recordings\\") + s_Name + "." :
+        "Couldn't write the session recording: carrying on without it.");
+    return s_Recording;
 }
 
 void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
@@ -1551,12 +1628,22 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     const double s_FrameGap = m_LastFrame > 0.0 ? s_Now - m_LastFrame : 0.0;
     m_LastFrame = s_Now;
     m_World.SetClock(s_Now);
+    std::optional<BlackBox::Scope> s_Frame(std::in_place, "the mod's frame");
     m_World.SetViewSize(m_ViewWidth, m_ViewHeight);
+    m_Rated = !m_World.IsSniperMap() && !coop::IsFreelancer(m_Book.Plan().site);
     m_World.SetPauseTogether(m_PauseTogetherSetting);
     m_World.SetSounds(m_SoundsSetting);
     m_World.SetFeet(m_FeetSetting);
     m_World.SetMarkRules(m_MarkSecondsSetting.load(), m_MaxMarksSetting.load());
     m_World.m_ListTargets = m_TargetAssistSetting;
+
+    // Freelancer: each player's plan to the other, and the partner's targets marked for us.
+    if (m_Session) {
+        m_Session->Config().freelancerOwnLoot = m_OwnLootSetting;
+        m_Session->SetFreelancerPlan(m_Book.Plan());
+        m_World.SetPartnerPeople(m_PartnerTargetsSetting && m_Session->Synced() ? m_Session->PeerFreelancerPlan() : coop::FreelancerPlan {});
+    }
+
 
     {
         const uint32_t s_Filter = m_ToastFilterSetting;
@@ -1600,7 +1687,7 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
                 CoopLog::Info("update", "the build for another game version is installed: getting the one for " + m_GameVersion);
 
             m_Updater.Start(s_Game, c_ModVersion, m_UpdateUrl,
-                "https://github.com/JordanRodrigues021/hitman-coop/releases/latest/download/" + UpdateFileFor(m_GameVersion), s_Reinstall);
+                "https://github.com/JordanRodrigues021/hitman-coop/releases/latest/download/update.txt", s_Reinstall);
         }
     }
 
@@ -1680,13 +1767,10 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
         m_MissionStart = s_Now;
         m_WaitEligibleUntil = s_Now + 20.0;
 
-        // The Freelancer safehouse ("snug") has no NPCs and nothing to share: said once, so a session
-        // there isn't taken for co-op not working (players pressed teamwork keys 60 times in one).
-        std::string s_Scene = m_World.CurrentScene().scene;
-        std::transform(s_Scene.begin(), s_Scene.end(), s_Scene.begin(), [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); });
-
-        if (s_Scene.find("/snug/") != std::string::npos && m_Session && m_Session->Active())
-            m_World.NotifyAs(SdkWorld::ToastKind::Warning, "The Freelancer safehouse has no co-op: start a mission (story, bonus, contract or Elusive Target) and you play it together.");
+        // The Freelancer safehouse has no NPCs and nothing to share: said once, so a session there isn't
+        // taken for co-op not working (players pressed teamwork keys 60 times in one).
+        if (coop::FreelancerSiteOf(m_World.CurrentScene().scene) == coop::FreelancerSite::Safehouse && m_Session && m_Session->Active())
+            m_World.NotifyAs(SdkWorld::ToastKind::Warning, "Freelancer: your safehouse, progress and gear stay your own. You play together when you both travel to the same place.");
     }
 
     UpdateLoadStage(s_Now);
@@ -1770,8 +1854,15 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     UpdateBusy(s_Now, s_FrameGap);
     UpdateHotkeys(s_Now);
     UpdateReconnect(s_Now);
-    m_World.UpdateMarks();
-    m_World.UpdatePartnerGlow(m_ShowSilhouette);
+    {
+        const BlackBox::Scope s_Section("marks");
+        m_World.UpdateMarks();
+    }
+    m_World.UpdateLevelWalks();
+    {
+        const BlackBox::Scope s_Section("the partner's glow");
+        m_World.UpdatePartnerGlow(m_ShowSilhouette);
+    }
     m_World.UpdatePeerAlerts();
 
     // The game's own online connections (Steam, IOI's servers): drops logged, and told during co-op.
@@ -1851,9 +1942,15 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
         }
     }
 
-    m_World.UpdatePoses();
+    {
+        const BlackBox::Scope s_Section("poses");
+        m_World.UpdatePoses();
+    }
     PublishStatus();
-    RunTestChannel(s_Now);
+    {
+        const BlackBox::Scope s_Section("the test channel");
+        RunTestChannel(s_Now);
+    }
 
     // The frame rate in a mission (a slow PC, or a heavy scene): below about 28 fps for 3 s the mod
     // does less; back above 40 fps it does it all again.
@@ -1875,6 +1972,7 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
         }
     }
 
+    s_Frame.reset();
     const double s_ModMs = (Now() - s_Now) * 1000.0;
     m_ModCostMs = static_cast<float>(m_ModCostMs * 0.95 + s_ModMs * 0.05);
     LogPerf(s_Now, s_FrameGap, s_ModMs);
@@ -1975,6 +2073,14 @@ void HitmanCoop::RunTestChannel(double p_Now) {
             m_World.SetPartnerGlow(std::clamp(std::atoi(s_Arg.c_str()), -1, 29));
             m_Test.Trace("partner glow " + std::to_string(m_World.PartnerGlow()));
         }
+        else if (s_Verb == "holdtemplates")
+            OwnEntities::LeaveBehind(s_Arg != "off");
+        else if (s_Verb == "nextscene")
+            m_TestScene = s_Arg;
+        else if (s_Verb == "partnerpeople") {
+            // The partner's Freelancer targets, made up: the first N living NPCs.
+            m_Test.Trace("partner people: " + m_World.TestPartnerPeople(static_cast<size_t>(std::max(0, std::atoi(s_Arg.c_str())))));
+        }
         else if (s_Verb == "page")
             m_Page = std::clamp(std::atoi(s_Arg.c_str()), 0, 5);
         else if (s_Verb == "diag")
@@ -2067,6 +2173,21 @@ void HitmanCoop::RunTestChannel(double p_Now) {
             std::sscanf(s_Arg.c_str(), "%u %u", &s_Type, &s_Context);
             m_Test.Trace(m_World.KnockOutTest(s_Type, s_Context));
         }
+        else if (s_Verb == "targets")
+            m_Test.Trace("targets: " + m_World.DescribeTargets());
+        else if (s_Verb == "room")
+            m_Test.Trace("room: " + m_World.RoomTest());
+        else if (s_Verb == "holddown") {
+            // holddown <action> <seconds>: a key kept down (aiming).
+            std::istringstream s_Args(s_Arg);
+            std::string s_Action;
+            double s_Seconds = 1.0;
+            s_Args >> s_Action >> s_Seconds;
+            std::lock_guard s_InputLock(m_InputMutex);
+            m_DigitalHolds[s_Action] = p_Now + s_Seconds;
+        }
+        else if (s_Verb == "killid")
+            m_Test.Trace("killid: " + m_World.KillTest(std::strtoull(s_Arg.c_str(), nullptr, 16)));
         else if (s_Verb == "victim")
             m_Test.Trace("victim: " + m_World.DescribeVictim());
         else if (s_Verb == "guards")
@@ -2123,6 +2244,8 @@ void HitmanCoop::RunTestChannel(double p_Now) {
             m_Test.Trace(m_World.BodyTest(s_Arg));
         else if (s_Verb == "bodymove")
             m_Test.Trace(m_World.BodyMoveTest(s_Arg));
+        else if (s_Verb == "wake")
+            m_Test.Trace(m_World.WakeTest());
         else if (s_Verb == "bodyprobe")
             m_Test.Trace(m_World.BodyProbeStart(s_Arg));
         // pausescreen: the partner's pause screen for 6 s, as it looks (no pause).
@@ -2372,6 +2495,8 @@ void HitmanCoop::PublishStatus() {
     m_Overlay = std::move(s_Overlay);
     m_OverlayReconnecting = m_Reconnecting;
     m_OverlayOurs = m_Tally.State();
+    m_OverlayPlan = m_Book.Plan();
+    m_OverlayTheirPlan = m_Session ? m_Session->PeerFreelancerPlan() : coop::FreelancerPlan {};
     m_OverlayWaiting = m_Waiting;
     m_OverlayWaitLeft = c_WaitMax - (s_Now - m_WaitStart);
     m_OverlayTogether = m_SyncedSince < 0.0 ? -1.0 : s_Now - m_SyncedSince;
@@ -2396,8 +2521,87 @@ void HitmanCoop::PublishStatus() {
         m_RelayStatus = *m_Relay;
 }
 
-DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnLoadScene, ZEntitySceneContext* th, SSceneInitParameters& p_Parameters) {
+DEFINE_PLUGIN_DETOUR(HitmanCoop, ZEvergreenCampaignManager*, OnCampaignMade, ZEvergreenCampaignManager* th) {
     std::lock_guard s_Lock(m_SessionMutex);
+    coop::FreelancerInputs s_Own;
+    const bool s_Read = Freelancer::Read(th, s_Own);
+    std::string s_Text;
+
+    for (const int32_t s_Value : s_Own.value)
+        s_Text += (s_Text.empty() ? "" : " ") + std::to_string(s_Value);
+
+    CoopLog::Fmt(coop::LogLevel::Info, "freelancer", "a campaign is being made (%s): %s", Freelancer::State().c_str(), s_Read ? s_Text.c_str() : "numbers not read");
+
+    // A host's game made new ones: the guest's can be made the same. Kept for a guest who joins later.
+    if (s_Read && !s_Own.Valid())
+        CoopLog::Fmt(coop::LogLevel::Warn, "freelancer", "those numbers aren't what they should be: not shared");
+    else if (s_Read)
+        m_OwnCampaign = s_Own;
+
+    if (m_OwnCampaign && m_Session)
+        m_Session->SetFreelancer(*m_OwnCampaign);
+
+    // Ours made as the host's, only if this player asked for it: it is the campaign they will play.
+    std::unique_ptr<Freelancer::Borrowed> s_Hosts;
+
+    if (s_Read && m_SameCampaignSetting && m_Session && m_Session->HostFreelancer()) {
+        s_Hosts = std::make_unique<Freelancer::Borrowed>(th, *m_Session->HostFreelancer());
+        CoopLog::Fmt(coop::LogLevel::Info, "freelancer", "made from the host's numbers instead (seed %d)", m_Session->HostFreelancer()->Seed());
+    }
+
+    ZEvergreenCampaignManager* s_Result = p_Hook->CallOriginal(th);
+
+    if (s_Hosts) {
+        s_Hosts.reset();
+        m_World.Notify("Your new Freelancer campaigns are the same as " + m_Session->Status().peerName + "'s.");
+    }
+
+    if (m_Test.Enabled())
+        m_Test.Trace("freelancer: made" + Freelancer::Dump(th));
+
+    return HookResult(HookAction::Return(), s_Result);
+}
+
+// Has the game load p_Wanted where it asked for p_Scene (which becomes it). False if it isn't in the
+// game's files.
+bool HitmanCoop::LoadInstead(SSceneInitParameters& p_Parameters, coop::SceneDesc& p_Scene, coop::SceneDesc p_Wanted) {
+    // Only asked whether it is there: the game mounts what the scene needs by itself, as it loads it.
+    // A scene is a template ("pc_entitytemplate"): under "pc_entitytype", the name of a class, none is
+    // ever found, and until 0.16.0 a guest was never taken to the host's mission because of it.
+    const auto s_SceneRid = ZRuntimeResourceID::FromString("[" + ToLowerCopy(p_Wanted.scene) + "].pc_entitytemplate");
+    const auto& s_Chunks = SDK()->GetChunkIndicesForRuntimeResourceId(s_SceneRid);
+
+    if (s_Chunks.size() == 0) {
+        CoopLog::Fmt(coop::LogLevel::Warn, "scene", "not in the game's files: %s", p_Wanted.scene.c_str());
+        return false;
+    }
+
+    // Its mission bricks, and our own PC's simulation quality ones: the host's are for their CPU.
+    std::vector<std::string> s_Bricks;
+
+    for (const auto& s_Brick : p_Wanted.bricks)
+        if (!coop::SceneDesc::IsMachineBrick(s_Brick))
+            s_Bricks.push_back(s_Brick);
+
+    for (const auto& s_Brick : p_Scene.bricks)
+        if (coop::SceneDesc::IsMachineBrick(s_Brick))
+            s_Bricks.push_back(s_Brick);
+
+    p_Wanted.bricks = s_Bricks;
+    p_Parameters.m_SceneResource = ZString(p_Wanted.scene);
+    p_Parameters.m_aAdditionalBrickResources.clear();
+
+    for (const auto& s_Brick : p_Wanted.bricks)
+        p_Parameters.m_aAdditionalBrickResources.push_back(ZString(s_Brick));
+
+    p_Parameters.m_CodeNameHint = ZString(p_Wanted.codename);
+    p_Scene = std::move(p_Wanted);
+    Logger::Info("[HitmanCoop] Redirected scene load to {}", p_Scene.scene);
+    return true;
+}
+
+DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnLoadScene, ZEntitySceneContext* th, SSceneInitParameters& p_Parameters) {
+    std::unique_lock s_Lock(m_SessionMutex);
 
     coop::SceneDesc s_Scene;
     s_Scene.scene.assign(p_Parameters.m_SceneResource.c_str(), p_Parameters.m_SceneResource.size());
@@ -2406,52 +2610,38 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnLoadScene, ZEntitySceneContext* th, SSc
     for (const auto& s_Brick : p_Parameters.m_aAdditionalBrickResources)
         s_Scene.bricks.emplace_back(s_Brick.c_str(), s_Brick.size());
 
+    // Tests: another scene in this one's place (a sniper map offline), as following the host does.
+    if (m_Test.Enabled() && !m_TestScene.empty() && s_Scene.scene.find("/Missions/") != std::string::npos) {
+        std::istringstream s_Parts(std::exchange(m_TestScene, {}));
+        coop::SceneDesc s_Wanted;
+        std::getline(s_Parts, s_Wanted.scene, '|');
+
+        for (std::string s_Brick; std::getline(s_Parts, s_Brick, '|');)
+            s_Wanted.bricks.push_back(s_Brick);
+
+        s_Wanted.codename = s_Scene.codename;
+
+        // Never Freelancer: that is a player's own campaign.
+        if (coop::FreelancerSiteOf(s_Wanted.scene) == coop::FreelancerSite::None && LoadInstead(p_Parameters, s_Scene, s_Wanted))
+            m_Test.Trace("test scene: " + s_Wanted.scene);
+        else
+            m_Test.Trace("test scene: not loaded, " + s_Wanted.scene);
+    }
+
+    // Freelancer: the safehouse, and the missions with scenes of their own.
+    s_Scene.freelancer = coop::IsFreelancer(coop::FreelancerSiteOf(s_Scene.scene));
+    m_Book.Enter(s_Scene.scene);
+
     // A client starting any mission at the host's location is taken to the host's exact mission
     // there. Never to another location: the client only plays locations it started itself.
     coop::SceneDesc s_HostScene;
 
     if (m_Session && m_FollowHostSetting && SdkWorld::IsMissionScene(s_Scene.scene) &&
         m_Session->RedirectFor(s_Scene, s_HostScene)) {
-        // The mission's own packages (e.g. a different mission's bricks at this location) may not be
-        // mounted yet; mount them as the Outfits mod does.
-        const auto s_SceneRid = ZRuntimeResourceID::FromString("[" + ToLowerCopy(s_HostScene.scene) + "].pc_entitytype");
-        const auto& s_Chunks = SDK()->GetChunkIndicesForRuntimeResourceId(s_SceneRid);
-
-        if (s_Chunks.size() == 0) {
-            m_World.Notify("Can't find the host's mission (" + s_HostScene.codename +
-                ") in your game files, so you stay in the mission you picked.");
-        }
-        else {
-            for (const uint32_t s_Chunk : s_Chunks) {
-                if (!SDK()->IsChunkMounted(s_Chunk))
-                    SDK()->MountChunk(s_Chunk);
-            }
-
-            // The host's mission bricks, and our own PC's simulation quality ones: the host's are
-            // for their CPU.
-            std::vector<std::string> s_Bricks;
-
-            for (const auto& s_Brick : s_HostScene.bricks)
-                if (!coop::SceneDesc::IsMachineBrick(s_Brick))
-                    s_Bricks.push_back(s_Brick);
-
-            for (const auto& s_Brick : s_Scene.bricks)
-                if (coop::SceneDesc::IsMachineBrick(s_Brick))
-                    s_Bricks.push_back(s_Brick);
-
-            s_HostScene.bricks = s_Bricks;
-            p_Parameters.m_SceneResource = ZString(s_HostScene.scene);
-            p_Parameters.m_aAdditionalBrickResources.clear();
-
-            for (const auto& s_Brick : s_HostScene.bricks)
-                p_Parameters.m_aAdditionalBrickResources.push_back(ZString(s_Brick));
-
-            p_Parameters.m_CodeNameHint = ZString(s_HostScene.codename);
-            s_Scene = s_HostScene;
-
+        if (!LoadInstead(p_Parameters, s_Scene, s_HostScene))
+            m_World.Notify("Can't find the host's mission (" + s_HostScene.codename + ") in your game files, so you stay in the mission you picked.");
+        else
             m_World.Notify("Taking you to " + m_Session->Status().peerName + "'s mission.");
-            Logger::Info("[HitmanCoop] Redirected scene load to {}", s_HostScene.scene);
-        }
     }
 
     // The mission just cleared, loaded again: a restart that reloads everything (or a save of it
@@ -2478,7 +2668,11 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnLoadScene, ZEntitySceneContext* th, SSc
     Logger::Info("[HitmanCoop] Loading {} with bricks: {}", s_Scene.scene, s_BrickList.empty() ? "none" : s_BrickList);
     m_Test.Trace("scene: loading " + s_Scene.scene + (s_Restart ? " (restart)" : "") + " bricks [" + s_BrickList + "]");
     m_World.OnSceneLoading(s_Scene);
-    return HookResult<bool>(HookAction::Continue());
+    s_Lock.unlock();
+    const bool s_Loaded = p_Hook->CallOriginal(th, p_Parameters);
+    s_Lock.lock();
+    m_World.OnSceneLoadStarted();
+    return HookResult<bool>(HookAction::Return(), s_Loaded);
 }
 
 void HitmanCoop::OnMissionRestarted(const std::string& p_Scene) {
@@ -2613,6 +2807,28 @@ DEFINE_PLUGIN_DETOUR(
     HitmanCoop, void, OnEventSent, ZAchievementManagerSimple* th, uint32_t p_EventIndex, const ZDynamicObject& p_Event
 ) {
     std::lock_guard s_Lock(m_SessionMutex);
+
+    if (m_Test.Enabled()) {
+        ZString s_Raw;
+        Functions::ZDynamicObject_ToString->Call(const_cast<ZDynamicObject*>(&p_Event), s_Raw);
+
+        if (const std::string s_Whole(s_Raw.c_str(), s_Raw.size()); s_Whole.find("vergreen") != std::string::npos || EventName(s_Whole) == "ContractStart")
+            m_Test.Trace("freelancer: event " + s_Whole.substr(0, 1800));
+    }
+
+    // Freelancer: whom we are after and where we are headed, kept before there is a session too. The
+    // partner's kills count here: a target they took out is off our list.
+    if (coop::IsFreelancer(m_Book.Plan().site)) {
+        ZString s_Data;
+        Functions::ZDynamicObject_ToString->Call(const_cast<ZDynamicObject*>(&p_Event), s_Data);
+        const std::string s_Json(s_Data.c_str(), s_Data.size());
+
+        if (const std::string s_Name = EventName(s_Json); m_Book.Add(s_Name, s_Json)) {
+            const auto& s_Plan = m_Book.Plan();
+            CoopLog::Fmt(coop::LogLevel::Info, "freelancer", "%s: %zu targets, %zu suspects%s%s", s_Name.c_str(), s_Plan.targets.size(), s_Plan.suspects.size(),
+                s_Plan.campaign.empty() ? "" : ", campaign known", s_Plan.destination.empty() ? "" : ", destination known");
+        }
+    }
 
     // Read in any session (our mission's stats count from the start, even before the partner is in).
     if (m_Session && m_Session->Active()) {
@@ -2751,6 +2967,9 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnInputDigital, ZInputAction* th, int32_t
 
     if (s_Now < m_InputLogUntil)
         m_InputSeen.insert(th->m_szName);
+
+    if (const auto s_Down = m_DigitalHolds.find(th->m_szName); s_Down != m_DigitalHolds.end() && s_Now < s_Down->second)
+        return HookResult<bool>(HookAction::Return(), true);
 
     if (m_PressAction == th->m_szName) {
         if (m_PressPending) {

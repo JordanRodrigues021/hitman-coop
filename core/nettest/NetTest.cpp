@@ -702,6 +702,23 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
                     static_cast<unsigned long long>(s_Best), s_BestDist);
             }
         }
+        else if (p_Command.rfind("kill ", 0) == 0 || p_Command.rfind("npc ", 0) == 0) {
+            // kill <id>: that NPC, however far away. npc <id>: how it is here.
+            const uint64_t s_Id = std::strtoull(p_Command.c_str() + p_Command.find(' ') + 1, nullptr, 16);
+            const auto s_It = std::find_if(s_World.npcs.begin(), s_World.npcs.end(), [&](const auto& p_Npc) { return p_Npc.first == s_Id; });
+
+            if (s_It == s_World.npcs.end()) {
+                Log("NPC %016llx isn't here.", static_cast<unsigned long long>(s_Id));
+                return;
+            }
+
+            if (p_Command[0] == 'k') {
+                s_KilledHere.insert(s_Id);
+                s_World.KillNpc(s_Id);
+            }
+
+            Log("NPC %016llx is %s.", static_cast<unsigned long long>(s_Id), s_It->second.Alive() ? "alive" : "dead");
+        }
         else if (p_Command == "kill") {
             if (!s_Session.Synced() || !s_World.remoteShown) {
                 Log("Can't kill yet: not in the host's mission.");

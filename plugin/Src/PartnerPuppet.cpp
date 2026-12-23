@@ -3,6 +3,7 @@
 // the author credit, and don't publish a changed copy as your own work or under the HITMAN Co-op name.
 
 #include "PartnerPuppet.h"
+#include "OwnEntities.h"
 
 #include <algorithm>
 #include <cmath>
@@ -79,7 +80,15 @@ ZEntityRef PartnerPuppet::Spawn(TResourcePtr<ZTemplateEntityFactory>& p_Factory,
     if (!s_Entity && m_Trace)
         m_Trace(std::string("puppet: could not create ") + p_Name);
 
+    OwnEntities::Add(s_Entity);
     return s_Entity;
+}
+
+void PartnerPuppet::ReleaseTemplates() {
+    for (auto* s_Factory : { &m_SpatialFactory, &m_PatrolFactory, &m_PromoterFactory, &m_LookAtFactory }) {
+        s_Factory->~TResourcePtr<ZTemplateEntityFactory>();
+        new (s_Factory) TResourcePtr<ZTemplateEntityFactory>();
+    }
 }
 
 PartnerPuppet::Load PartnerPuppet::Request(const TraceFn& p_Trace) {
@@ -200,12 +209,7 @@ void PartnerPuppet::SendTo(const coop::Transform& p_Goal, bool p_Final, double p
 }
 
 void PartnerPuppet::Detach() {
-    const auto Delete = [](ZEntityRef& p_Entity) {
-        if (p_Entity)
-            Functions::ZEntityManager_DeleteEntity->Call(Globals::EntityManager, p_Entity, {});
-
-        p_Entity = {};
-    };
+    using OwnEntities::Delete;
 
     Delete(m_LookAt);
     Delete(m_LookTarget);

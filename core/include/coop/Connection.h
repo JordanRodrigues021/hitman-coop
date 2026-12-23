@@ -60,7 +60,9 @@ public:
     static constexpr size_t kMaxPacketsPerFlush = 16;
     static constexpr double kUnreliableHold = 0.25;
 
-    explicit Connection(Endpoint p_Remote, uint16_t p_InitialSeq = 0, uint16_t p_InitialReliableId = 0);
+    // Packets count from 1: a partner who has heard nothing yet acknowledges packet 0, and that must
+    // not be one of ours (it was the host's Welcome; lost, it counted as arrived).
+    explicit Connection(Endpoint p_Remote, uint16_t p_InitialSeq = 1, uint16_t p_InitialReliableId = 0);
 
     // Returns false if the payload is too large to ever send.
     bool SendReliable(MsgType p_Type, std::vector<uint8_t> p_Payload);

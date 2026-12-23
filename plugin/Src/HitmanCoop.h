@@ -43,6 +43,7 @@ class HitmanCoop : public IPluginInterface {
 public:
     HitmanCoop();
     ~HitmanCoop() override;
+    bool IsWindowOpenForPreview() const { return m_ShowWindow; } // tools/uipreview
 
     void Init() override;
     void OnEngineInitialized() override;
@@ -50,6 +51,8 @@ public:
     void OnDrawUI(bool p_HasFocus) override;
 
 private:
+    friend struct UiPreview; // tools/uipreview: fills in made-up sessions
+    friend int main(int, char**);
     static std::string ModsFolder();
     // A "category: text" line at info level (see Log.h).
     void AppendLog(const std::string& p_Line);
@@ -95,8 +98,10 @@ private:
     bool m_AnyGameVersion = false; // [general] any_game_version=1 skips that check
     std::string UnsupportedText() const;
 
+    bool LoadInstead(SSceneInitParameters& p_Parameters, coop::SceneDesc& p_Scene, coop::SceneDesc p_Wanted);
     DECLARE_PLUGIN_DETOUR(HitmanCoop, bool, OnLoadScene, ZEntitySceneContext*, SSceneInitParameters&);
     DECLARE_PLUGIN_DETOUR(HitmanCoop, void, OnClearScene, ZEntitySceneContext*, bool p_FullyUnloadScene);
+    DECLARE_PLUGIN_DETOUR(HitmanCoop, ZEvergreenCampaignManager*, OnCampaignMade, ZEvergreenCampaignManager* th);
     DECLARE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalOutputPin, ZEntityRef p_Entity, uint32_t p_PinId, const ZObjectRef& p_Data);
     // Our mission restarted (or a save of it loaded): the partner's restarts too.
     void OnMissionRestarted(const std::string& p_Scene);
@@ -167,6 +172,8 @@ private:
         double seconds = 0.0;
     } m_Record;
     std::atomic<bool> m_SaveRequested { false };
+    // The mission has the game's Silent Assassin rating (Sniper Assassin and Freelancer have none).
+    std::atomic<bool> m_Rated { true };
     double m_RecordSavedAt = 0.0;
 
     // The end-of-mission summary, shown for a while (under m_StatusMutex).
@@ -175,6 +182,7 @@ private:
         double seconds = 0.0;
         coop::MsgPlayerState ours, theirs;
         bool theirsKnown = false;
+        bool rated = true;
         std::string partner, silentAssassin;
     } m_Summary;
 
@@ -246,6 +254,7 @@ private:
     double m_PressExpires = 0.0;
     std::set<std::string> m_AnalogSeen;
     std::map<std::string, std::pair<float, double>> m_AnalogHolds; // action -> value, until
+    std::map<std::string, double> m_DigitalHolds; // action -> down until
     bool m_RelayFailShown = false;
 
     void WatchRelay(double p_Now);
@@ -283,11 +292,20 @@ private:
     void DrawSummary();
     void DrawWhatsNew();
     void DrawToasts();
+    void DrawDebug(const coop::SessionStatus& p_Status);
+    std::unique_ptr<coop::IDatagramSocket> Recorded(std::unique_ptr<coop::IDatagramSocket> p_Socket, const char* p_Role);
     void DrawWindow(const coop::SessionStatus& p_Status, bool p_InMission, const std::optional<coop::RelayState>& p_Relay);
     void DrawHeader(const coop::SessionStatus& p_Status, bool p_InMission);
     void StatusLine(const coop::SessionStatus& p_Status, bool p_InMission, ImVec4& p_Colour, std::string& p_Text) const;
     void DrawSteamFriends(bool p_Hosting);
     void DrawJoinBox();
+    void DrawModes(const coop::SessionStatus& p_Status);
+    void DrawTogether(const coop::SessionStatus& p_Status, bool p_InMission);
+    void DrawPlayerCard(const char* p_Id, const std::string& p_Name, const ImVec4& p_Colour, const char* p_Role, const std::string& p_Line,
+        const ImVec4& p_LineColour, float p_Width);
+    void DrawStats(const coop::PlayerStats& p_Ours, const coop::PlayerStats* p_Theirs, const std::string& p_Partner);
+    void DrawFreelancerSettings(bool& p_Changed);
+    bool DrawFreelancer(const coop::SessionStatus& p_Status);
     // The window key's name for messages ("F2").
     static std::string WindowKey();
     void DrawPlayTab(const coop::SessionStatus& p_Status, bool p_InMission, const std::optional<coop::RelayState>& p_Relay);
@@ -308,6 +326,7 @@ private:
     bool m_OverlayReconnecting = false;
     // Also under m_StatusMutex, for the HUD: our mission stats, the start-together wait, the timer.
     coop::MsgPlayerState m_OverlayOurs;
+    coop::FreelancerPlan m_OverlayPlan, m_OverlayTheirPlan;
     bool m_OverlayWaiting = false;
     double m_OverlayWaitLeft = 0.0;
     double m_OverlayTogether = -1.0; // seconds in the mission together, -1: not together
@@ -340,6 +359,9 @@ private:
     uint64_t m_PendingInvite = 0;
     bool m_PendingOverlayInvite = false;
     bool m_FocusJoin = false;
+    int m_SettingsGroup = 0;
+    bool m_KickAsked = false;    // "Remove partner" was clicked once
+    int m_WindowFrame = -10;     // the last frame the menu was drawn in
     uint64_t m_ScratchId = 0;
     std::atomic<float> m_ViewWidth { 0.f };
     std::atomic<float> m_ViewHeight { 0.f };
@@ -386,6 +408,17 @@ private:
     char m_RelayBuffer[128] = "";
     int m_Port = coop::kDefaultPort;
     bool m_FollowHost = true;
+    bool m_SameCampaign = false;
+    std::atomic<bool> m_SameCampaignSetting { false };
+    // Freelancer: where we stand in our own campaign, from the game's events (game thread).
+    coop::FreelancerBook m_Book;
+    bool m_OwnLoot = true;
+    std::atomic<bool> m_OwnLootSetting { true };
+    bool m_PartnerTargets = true; // the partner's targets shown to us too
+    std::atomic<bool> m_PartnerTargetsSetting { true };
+    // Tests: the next mission the game loads is this one instead ("scene|brick|brick").
+    std::string m_TestScene;
+    std::optional<coop::FreelancerInputs> m_OwnCampaign;
     bool m_CorrectNpcs = true;
     float m_LocalBubble = 8.f;
     bool m_ShowToasts = true;
@@ -436,6 +469,8 @@ private:
     std::atomic<uint32_t> m_ToastFilterSetting { 0xF };
     // Display toggles asked for by hotkeys (the UI owns those settings).
     std::atomic<bool> m_ToggleHudAsked { false };
+    std::atomic<bool> m_ShowDebug { false };
+    std::atomic<bool> m_RecordSessions { false };
     std::atomic<bool> m_ToggleRadarAsked { false };
     // The CO-OP window's own key (F2): opened with the mouse, without the mod loader's menu.
     std::atomic<bool> m_OpenWindowAsked { false };

@@ -119,12 +119,43 @@ const char* BlackBox::Section() {
     return g_Section;
 }
 
-BlackBox::Scope::Scope(const char* p_Section) : m_Previous(g_Section) {
+namespace {
+// (Scopes are the game's main thread's only.)
+int64_t g_InnerTicks = 0;
+int64_t g_SlowestTicks = 0;
+const char* g_SlowestSection = "";
+
+int64_t Ticks() {
+    LARGE_INTEGER s_Now;
+    QueryPerformanceCounter(&s_Now);
+    return s_Now.QuadPart;
+}
+}
+
+BlackBox::Scope::Scope(const char* p_Section) : m_Previous(g_Section), m_Began(Ticks()), m_Inner(g_InnerTicks) {
     g_Section = p_Section;
+    g_InnerTicks = 0;
 }
 
 BlackBox::Scope::~Scope() {
+    const int64_t s_All = Ticks() - m_Began;
+
+    if (const int64_t s_Own = s_All - g_InnerTicks; s_Own > g_SlowestTicks) {
+        g_SlowestTicks = s_Own;
+        g_SlowestSection = g_Section;
+    }
+
+    g_InnerTicks = m_Inner + s_All;
     g_Section = m_Previous;
+}
+
+BlackBox::Slowest BlackBox::TakeSlowest() {
+    LARGE_INTEGER s_Freq;
+    QueryPerformanceFrequency(&s_Freq);
+    const Slowest s_Out { g_SlowestSection, g_SlowestTicks * 1000.0 / static_cast<double>(s_Freq.QuadPart) };
+    g_SlowestTicks = 0;
+    g_SlowestSection = "";
+    return s_Out;
 }
 
 BlackBox::Guarded::Guarded(const char* p_What) : m_Previous(t_Guarded) {

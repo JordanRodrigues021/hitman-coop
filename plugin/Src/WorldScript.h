@@ -44,7 +44,9 @@ void SetShared(bool p_On);
 bool Shared();
 
 // What a pin carries: nothing, or a simple value that can be sent (anything else is never shared).
-enum ValueKind : int { Value_None = 0, Value_Int32 = 1, Value_Bool = 2, Value_Float = 3, Value_UInt32 = 4, Value_Other = -1 };
+enum ValueKind : int { Value_None = 0, Value_Int32 = 1, Value_Bool = 2, Value_Float = 3, Value_UInt32 = 4,
+    Value_Action = 5, // SActionInfo: the kind of action, who did it and to what; the kind is sent, the rest is each game's own
+    Value_Other = -1 };
 ValueKind KindOf(const char* p_TypeName);
 
 // From the output pin hook, on whatever thread signals it. Cheap for anything not watched.

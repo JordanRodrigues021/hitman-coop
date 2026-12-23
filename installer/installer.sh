@@ -23,8 +23,7 @@ shopt -s nullglob
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 MOD_NAME="HitmanCoop"
-# The build for the game version found (select_payload): files/ for the current game (3.290.x),
-# files-3.280/ for players who can't update past 3.280.
+# The files for the one game version supported, the newest.
 PAYLOAD="$SCRIPT_DIR/files"
 MANIFEST_NAME="HitmanCoop-install.json"
 DEFAULT_UDP_PORT="47047"
@@ -689,20 +688,14 @@ install_mod() {
     [[ -n $version ]] || version="unknown"
     Say "Game: HITMAN World of Assassination $version - $(game_store "$game") - $game"
 
-    # The build for this game version: each needs its own mod loader (ZHMModSDK) and DLL.
-    local build="3.290"
-    PAYLOAD="$SCRIPT_DIR/files"
-    if [[ $version == 3.280.* && -f "$SCRIPT_DIR/files-3.280/mods/$MOD_NAME.dll" ]]; then
-        PAYLOAD="$SCRIPT_DIR/files-3.280"
-        build="3.280"
-    fi
+    local build="3.300.1"
 
     [[ -f "$PAYLOAD/mods/$MOD_NAME.dll" ]] ||
         Die "The installer's 'files' folder is missing. Extract the whole archive before running installer.sh."
 
-    Say "Installing the HITMAN Co-op build for game $build.x."
+    Say "Installing the HITMAN Co-op build for game $build."
     if [[ $version != "$build"* ]]; then
-        Say "Note: there's no HITMAN Co-op build for game $version yet; the $build one is installed. Co-op stays off in the game (it says so) until you update the game; the game itself runs normally."
+        Say "Note: HITMAN Co-op is for game $build, and yours is $version. Co-op stays off in the game (it says so) until the two match: update the game; the game itself runs normally."
     fi
 
     # An existing mod loader: ours replaces it (the mod is built for this one),

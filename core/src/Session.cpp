@@ -3,6 +3,7 @@
 // the author credit, and don't publish a changed copy as your own work or under the HITMAN Co-op name.
 
 #include "coop/Session.h"
+#include "coop/GameEvents.h"
 
 #include <algorithm>
 #include <cmath>
@@ -77,6 +78,7 @@ void Session::Host(std::unique_ptr<IDatagramSocket> p_Socket) {
 
     // The host may already be in a mission when it starts hosting.
     m_LocalInScene = m_World.IsInScene();
+    m_LocalSite = m_LocalInScene ? FreelancerSiteOf(m_World.CurrentScene().scene) : FreelancerSite::None;
 
     if (m_LocalInScene && ++m_Epoch == 0)
         ++m_Epoch;
@@ -97,8 +99,12 @@ void Session::Join(std::unique_ptr<IDatagramSocket> p_Socket, const Endpoint& p_
     m_PeerBusyUntil = 0.0;
     m_Epoch = 0;
     m_HostScene = {};
+    m_HostFreelancer.reset();
+    m_PeerPlan = {};
+    m_ToldGap.clear();
     m_LocalReadyEpoch = 0;
     m_LocalInScene = m_World.IsInScene();
+    m_LocalSite = m_LocalInScene ? FreelancerSiteOf(m_World.CurrentScene().scene) : FreelancerSite::None;
 
     Log(LogLevel::Info, "net", "joining %s %s (mod %s, protocol %u, game %s)", p_Host.IsSteam() ? "through Steam," : p_Host.IsRelay() ? "through the co-op server," : "directly,",
         p_Host.ToString().c_str(), m_Config.modVersion.c_str(), kProtocolVersion, m_Config.gameVersion.c_str());
@@ -134,6 +140,9 @@ void Session::Leave(const std::string& p_Reason, double p_Now) {
     m_PeerHandshaken = false;
     m_Epoch = 0;
     m_HostScene = {};
+    m_HostFreelancer.reset();
+    m_PeerPlan = {};
+    m_ToldGap.clear();
     m_PeerReadyEpoch = 0;
     m_LocalReadyEpoch = 0;
     m_HasRemoteOutfit = false;
@@ -194,9 +203,16 @@ void Session::ResetSceneState() {
     m_HostDead.clear();
     m_ClientNpcAlive.clear();
     m_KillRequested.clear();
-    m_KillApplied.clear();
     m_NpcSent.clear();
     m_KnownDown.clear();
+    m_WantLife.clear();
+    m_DownSeen.clear();
+    m_UpSince.clear();
+    m_WokeAt.clear();
+    m_DeadKnown.clear();
+    m_Doubted.clear();
+    m_LifeOffSince.clear();
+    m_LifeListAt = 0;
     m_PoseSent.clear();
     m_NpcCacheValid = false;
     m_ToldAboutMismatch = false;
@@ -204,7 +220,9 @@ void Session::ResetSceneState() {
 
 void Session::OnLocalSceneLoaded() {
     ResetSceneState();
+    m_Items.clear();
     m_LocalInScene = true;
+    m_LocalSite = FreelancerSiteOf(m_World.CurrentScene().scene);
 
     if (m_Role == SessionRole::Host) {
         ++m_Epoch;
@@ -223,6 +241,8 @@ void Session::OnLocalSceneLoaded() {
         m_LocalReadyEpoch = 0;
     }
 
+    TellFreelancerGap();
+
     // Our load is done: the partner stops waiting.
     if (m_Conn && m_State == SessionState::Connected)
         m_Conn->SendReliable(MsgType::Busy, Encode(MsgBusy { 0 }));
@@ -230,7 +250,9 @@ void Session::OnLocalSceneLoaded() {
 
 void Session::OnLocalSceneUnloaded() {
     ResetSceneState();
+    m_Items.clear();
     m_LocalInScene = false;
+    m_LocalSite = FreelancerSite::None;
 
     if (m_Role == SessionRole::Host) {
         SendSceneInfo();
@@ -372,6 +394,11 @@ bool Session::RedirectFor(const SceneDesc& p_Loading, SceneDesc& p_Out) const {
     if (!GetHostScene(s_Host) || s_Host.SameAs(p_Loading) || !s_Host.SameLocationAs(p_Loading))
         return false;
 
+    // Out of a Freelancer mission the player's campaign would count it as abandoned, and into one
+    // there is no campaign for it.
+    if (s_Host.freelancer || p_Loading.freelancer)
+        return false;
+
     p_Out = s_Host;
     return true;
 }
@@ -409,6 +436,13 @@ SessionStatus Session::Status() const {
     s_Status.lostConnection = m_LostConnection;
     s_Status.playbackDelayMs = m_RemoteAvatar.Delay() * 1000.0;
     s_Status.sendKbps = m_SendKbps;
+    s_Status.receiveKbps = m_ReceiveKbps;
+    s_Status.livesRepaired = m_LivesRepaired;
+    s_Status.itemsRepaired = m_ItemsRepaired;
+    s_Status.livesPending = m_WantLife.size();
+    s_Status.itemsTracked = m_Items.size();
+    s_Status.lastRepair = m_LastRepair;
+    s_Status.lastRepairAgo = m_LastRepairAt >= 0.0 ? m_TickNow - m_LastRepairAt : -1.0;
 
     if (s_Status.peerBusy) {
         s_Status.peerBusyStage = m_PeerBusyStage;
@@ -442,10 +476,22 @@ uint32_t Session::SyncedEpoch() const {
 }
 
 void Session::Tick(double p_Now, float p_Dt) {
-    if (m_Role == SessionRole::None)
-        return;
-
     m_TickNow = p_Now;
+
+    if (m_Role == SessionRole::None) {
+        // Cut off, and about to be tried again: what our player does meanwhile isn't forgotten.
+        if (m_LostConnection)
+            RecordItems();
+
+        return;
+    }
+
+    // What our player changed, before the partner's word is read: a change of theirs to the same thing,
+    // read first, was laid over ours in the world while the ledger had ours down as the later one.
+    if (IsSynced())
+        UpdateItems();
+    else
+        RecordItems(); // the partner is still loading, or away for a moment
 
     // A long gap since the last tick is our own stall (a load): what the partner sent meanwhile is
     // only being read now, so their silence isn't counted until it has been.
@@ -455,6 +501,7 @@ void Session::Tick(double p_Now, float p_Dt) {
     m_LastTick = p_Now;
     m_NpcCacheValid = false;
     ReceivePackets(p_Now);
+    m_LastTickAt = p_Now;
 
     if (m_Role == SessionRole::None)
         return;
@@ -511,7 +558,6 @@ void Session::Tick(double p_Now, float p_Dt) {
         UpdateOutfit();
         UpdateSkeleton(p_Now);
         UpdateAvatar(p_Now);
-        UpdateItems();
         UpdateAlerts(p_Now);
         UpdateSharedNpcs(p_Now);
         SendNpcCheck(p_Now);
@@ -528,6 +574,8 @@ void Session::Tick(double p_Now, float p_Dt) {
                 UpdateNpcsHost(p_Now);
             else
                 UpdateNpcsClient(std::min(m_NpcScanDt, 0.25f));
+
+            UpdateLives(p_Now);
 
             m_NpcScanDt = 0.f;
         }
@@ -585,7 +633,11 @@ void Session::ReceivePackets(double p_Now) {
             continue;
         }
 
-        if (!m_Conn->Receive(s_Buffer, static_cast<size_t>(s_Size), p_Now))
+        // When it arrived, not when this frame got round to it: a slow frame here is no jitter on
+        // the link. (Never before the last tick, which took everything there was.)
+        m_ArrivedAt = std::clamp(p_Now - m_Socket->LastWaited(), std::min(m_LastTickAt, p_Now), p_Now);
+
+        if (!m_Conn->Receive(s_Buffer, static_cast<size_t>(s_Size), m_ArrivedAt))
             continue;
 
         Message s_Msg;
@@ -606,6 +658,55 @@ void Session::RejectStranger(const Endpoint& p_From, const std::string& p_Reason
         m_Socket->SendTo(p_From, s_Datagram.data(), s_Datagram.size());
 }
 
+// The safehouse is the player's own: its gear wall is what they own for good. Only the partner themself
+// is let in there (who they are, where they stand, what they say), and only by this list: whatever is
+// added to the protocol later stays out until it is put here.
+bool Session::MayTouchOurs(MsgType p_Type) const {
+    if (!IsFreelancer(m_LocalSite))
+        return true;
+
+    if (p_Type == MsgType::Item || p_Type == MsgType::ItemHashes)
+        return m_LocalSite != FreelancerSite::Safehouse && !m_Config.freelancerOwnLoot;
+
+    if (m_LocalSite != FreelancerSite::Safehouse)
+        return true;
+
+    switch (p_Type) {
+        case MsgType::Hello:
+        case MsgType::Welcome:
+        case MsgType::Reject:
+        case MsgType::Disconnect:
+        case MsgType::SceneInfo:
+        case MsgType::SceneReady:
+        case MsgType::AvatarState:
+        case MsgType::Outfit:
+        case MsgType::MissionEvent: // each by its name, below
+        case MsgType::Pose:
+        case MsgType::Skeleton:
+        case MsgType::Pause:
+        case MsgType::Chat:
+        case MsgType::Mark:
+        case MsgType::Busy:
+        case MsgType::PlayerState:
+        case MsgType::Freelancer:
+        case MsgType::FreelancerPlan:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool Session::MayTouchOurs(const std::string& p_Event) const {
+    if (!IsFreelancer(m_LocalSite))
+        return true;
+
+    if (m_LocalSite != FreelancerSite::Safehouse)
+        return p_Event != "Coop_ItemSpawn" || !m_Config.freelancerOwnLoot;
+
+    static constexpr const char* c_Teamwork[] = { "Coop_Ping", "Coop_Ready", "Coop_ReadyCheck", "Coop_ComeHere", "Coop_Countdown", "Coop_Signal" };
+    return std::any_of(std::begin(c_Teamwork), std::end(c_Teamwork), [&](const char* p_Name) { return p_Event == p_Name; });
+}
+
 void Session::HandleMessage(const Message& p_Msg, double p_Now) {
     // Until the handshake is done, only handshake messages count.
     if (m_Role == SessionRole::Host && !m_PeerHandshaken && p_Msg.type != MsgType::Hello)
@@ -620,6 +721,9 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
     // alerts would go back to what they were.
     if (p_Msg.late && p_Msg.type != MsgType::NpcSnapshot && p_Msg.type != MsgType::NpcPose && p_Msg.type != MsgType::Pose &&
         p_Msg.type != MsgType::AvatarState && p_Msg.type != MsgType::VictimPose && p_Msg.type != MsgType::NpcCheck)
+        return;
+
+    if (!MayTouchOurs(p_Msg.type))
         return;
 
     switch (p_Msg.type) {
@@ -645,6 +749,7 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             m_ConnectedAt = p_Now;
             m_NextStatsLog = p_Now + 10.0;
             m_LogCount = {};
+            SendFreelancerPlan();
             Log(LogLevel::Info, "net", "connected to host '%s' in %.1f s: mod %s, game %s (ours %s)", m_PeerName.c_str(),
                 p_Now - m_ConnectStart, s_Welcome.modVersion.c_str(), s_Welcome.gameVersion.c_str(), m_Config.gameVersion.c_str());
             m_Message = "Connected to " + m_PeerName + ".";
@@ -700,6 +805,8 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                     else if (m_PeerScene.DiffersInDifficulty(s_Mine)) {
                         m_World.Notify(m_PeerName + " started this mission on a different difficulty. They have to start it again on yours.");
                     }
+
+                    TellFreelancerGap();
                 }
 
                 break;
@@ -723,8 +830,10 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                 }
                 else {
                     const std::string s_Where = LocationDisplayName(m_HostScene.Location());
-                    m_World.Notify(m_PeerName + " started a mission in " + s_Where + ". Start any mission in " +
-                        s_Where + " to join them.");
+                    m_World.Notify(m_HostScene.freelancer ?
+                        m_PeerName + " is in their Freelancer campaign (" + s_Where + "). Travel there from your own safehouse to play it together." :
+                        m_PeerName + " started a mission in " + s_Where + ". Start any mission in " + s_Where + " to join them.");
+                    TellFreelancerGap();
                 }
             }
 
@@ -752,10 +861,11 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             MsgAvatarState s_State;
 
             if (Decode(p_Msg.payload, s_State) && IsSynced() && s_State.epoch == m_Epoch) {
-                m_RemoteAvatar.Push(p_Now, s_State.timeMs, s_State.xf);
+                m_RemoteAvatar.Push(m_ArrivedAt, s_State.timeMs, s_State.xf);
 
                 if (!p_Msg.late) {
                     m_RemoteAvatarLast = s_State.xf;
+                    m_RemoteSight = s_State.sight;
                     m_HaveRemoteAvatar = true;
                 }
             }
@@ -767,7 +877,7 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             MsgPose s_Pose;
 
             if (Decode(p_Msg.payload, s_Pose) && IsSynced() && s_Pose.epoch == m_Epoch) {
-                m_RemotePose.Push(p_Now, s_Pose.timeMs, s_Pose.pose);
+                m_RemotePose.Push(m_ArrivedAt, s_Pose.timeMs, s_Pose.pose);
                 ++m_PosesReceived;
             }
 
@@ -784,8 +894,8 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                     m_VictimId = s_Victim.id;
                 }
 
-                m_VictimXf.Push(p_Now, s_Victim.body.timeMs, s_Victim.xf);
-                m_VictimPose.Push(p_Now, s_Victim.body.timeMs, s_Victim.body.pose);
+                m_VictimXf.Push(m_ArrivedAt, s_Victim.body.timeMs, s_Victim.xf);
+                m_VictimPose.Push(m_ArrivedAt, s_Victim.body.timeMs, s_Victim.body.pose);
 
                 if (!p_Msg.late)
                     m_VictimFlags = s_Victim.flags;
@@ -841,7 +951,7 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                 // Only NPCs the sender runs are in it; one we took over since is ours to move.
                 if (OwnerOf(s_Npc.id) != MyOwner()) {
                     auto& s_Puppet = m_Puppets[s_Npc.id];
-                    s_Puppet.xf.Push(p_Now, s_Snapshot.timeMs, s_Npc.xf);
+                    s_Puppet.xf.Push(m_ArrivedAt, s_Snapshot.timeMs, s_Npc.xf);
                     s_Puppet.lastData = p_Now;
                 }
             }
@@ -861,8 +971,11 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
         case MsgType::Restart: {
             MsgRestart s_Restart;
 
-            // Only into the same mission: the partner restarting something else changes nothing here.
-            if (Decode(p_Msg.payload, s_Restart) && m_World.IsInScene() && m_World.CurrentScene().scene == s_Restart.scene) {
+            // Only the mission we were in together: the same map is not enough, two missions share it
+            // (their story mission would restart our contract). Never Freelancer: that can't be
+            // restarted, only lost.
+            if (Decode(p_Msg.payload, s_Restart) && m_World.IsInScene() && m_World.CurrentScene().scene == s_Restart.scene &&
+                m_TogetherIn.SameAs(m_World.CurrentScene()) && !m_World.CurrentScene().freelancer) {
                 m_World.Notify(m_PeerName + " restarted the mission.");
                 m_World.RestartMission();
             }
@@ -915,7 +1028,61 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                 m_Puppets.erase(s_Down.id);
             }
 
-            m_World.KnockOutNpc(s_Down.id);
+            WantLife(s_Down.id, NpcLife::Down, "knocked out in the partner's game");
+            break;
+        }
+
+        case MsgType::NpcWoke: {
+            MsgNpcDied s_Up;
+
+            if (Decode(p_Msg.payload, s_Up) && s_Up.epoch == m_Epoch && IsSynced())
+                OnNpcWoke(s_Up.id);
+
+            break;
+        }
+
+        case MsgType::NpcDoubt: {
+            MsgNpcDied s_Doubt;
+
+            if (Decode(p_Msg.payload, s_Doubt) && s_Doubt.epoch == m_Epoch && IsSynced())
+                OnNpcDoubt(s_Doubt.id);
+
+            break;
+        }
+
+        case MsgType::NpcLives: {
+            MsgNpcLives s_Lives;
+
+            if (Decode(p_Msg.payload, s_Lives) && s_Lives.epoch == m_Epoch && IsSynced())
+                OnNpcLives(s_Lives, p_Now);
+
+            break;
+        }
+
+        case MsgType::ItemHashes: {
+            MsgItemHashes s_Hashes;
+
+            if (Decode(p_Msg.payload, s_Hashes) && s_Hashes.epoch == m_Epoch && IsSynced())
+                OnItemHashes(s_Hashes);
+
+            break;
+        }
+
+        case MsgType::FreelancerPlan: {
+            MsgFreelancerPlan s_Plan;
+
+            if (Decode(p_Msg.payload, s_Plan))
+                OnFreelancerPlan(std::move(s_Plan.plan));
+
+            break;
+        }
+
+        case MsgType::Freelancer: {
+            MsgFreelancer s_Campaign;
+
+            if (m_Role == SessionRole::Client && Decode(p_Msg.payload, s_Campaign))
+                m_HostFreelancer = s_Campaign.inputs;
+
             break;
         }
 
@@ -972,7 +1139,7 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
 
             s_Puppet.poseTimeMs = s_Pose.timeMs;
             s_Puppet.hasPoseTime = true;
-            s_Puppet.pose.Push(p_Now, s_Pose.timeMs, s_Puppet.poseNow);
+            s_Puppet.pose.Push(m_ArrivedAt, s_Pose.timeMs, s_Puppet.poseNow);
             s_Puppet.lastPose = p_Now;
             ++m_LogCount.posesIn;
             break;
@@ -983,6 +1150,8 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
 
             if (m_Role == SessionRole::Client && Decode(p_Msg.payload, s_Died) && s_Died.epoch == m_Epoch) {
                 m_HostDead.insert(s_Died.id);
+                m_DeadKnown.insert(s_Died.id);
+                WantLife(s_Died.id, NpcLife::Dead, "dead in the host's game");
                 Log(LogLevel::Debug, "npc", "host says %016llx is dead", static_cast<unsigned long long>(s_Died.id));
             }
 
@@ -996,10 +1165,12 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                 !IsSynced())
                 break;
 
-            // Only kill NPCs we know are alive; the death is then announced back by UpdateNpcsHost.
-            if (const auto s_It = m_HostNpcAlive.find(s_Request.id); s_It != m_HostNpcAlive.end() && s_It->second) {
+            // The death is then announced back by UpdateNpcsHost.
+            m_DeadKnown.insert(s_Request.id);
+
+            if (const auto s_It = m_HostNpcAlive.find(s_Request.id); s_It == m_HostNpcAlive.end() || s_It->second) {
                 Log(LogLevel::Debug, "npc", "client killed %016llx: killed here too", static_cast<unsigned long long>(s_Request.id));
-                m_World.KillNpc(s_Request.id);
+                WantLife(s_Request.id, NpcLife::Dead, "killed in the client's game");
             }
             else
                 Log(LogLevel::Debug, "npc", "client asked to kill %016llx, which isn't alive here", static_cast<unsigned long long>(s_Request.id));
@@ -1026,7 +1197,7 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             MsgItem s_Item;
 
             if (Decode(p_Msg.payload, s_Item) && s_Item.epoch == m_Epoch && IsSynced())
-                m_World.ApplyPeerItem(s_Item.change);
+                OnPeerItem(s_Item, p_Now);
 
             break;
         }
@@ -1052,7 +1223,7 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             MsgMissionEvent s_Event;
 
             // A big explosion is a burst of kills: 60 at once, then 15 a second.
-            if (Decode(p_Msg.payload, s_Event) && Admit(m_EventGate, p_Now, 15.0, 60.0))
+            if (Decode(p_Msg.payload, s_Event) && MayTouchOurs(s_Event.name) && Admit(m_EventGate, p_Now, 15.0, 60.0))
                 m_World.OnPeerMissionEvent(s_Event.name, s_Event.json);
 
             break;
@@ -1115,6 +1286,71 @@ void Session::HandleHello(const MsgHello& p_Hello, double p_Now) {
     }
 
     SendSceneInfo();
+    SendFreelancer();
+    SendFreelancerPlan();
+}
+
+void Session::SetFreelancer(const FreelancerInputs& p_Inputs) {
+    if (!p_Inputs.Valid())
+        return;
+
+    m_OwnFreelancer = p_Inputs;
+    SendFreelancer();
+}
+
+void Session::SetFreelancerPlan(const FreelancerPlan& p_Plan) {
+    if (p_Plan == m_OwnPlan || !p_Plan.Valid())
+        return;
+
+    m_OwnPlan = p_Plan;
+    SendFreelancerPlan();
+}
+
+void Session::SendFreelancerPlan() {
+    if (m_Conn && m_State == SessionState::Connected && (m_Role == SessionRole::Client || m_PeerHandshaken))
+        m_Conn->SendReliable(MsgType::FreelancerPlan, Encode(MsgFreelancerPlan { m_OwnPlan }));
+}
+
+void Session::OnFreelancerPlan(FreelancerPlan p_Plan) {
+    // Drawn as it is: plain letters only, whatever the other game sent.
+    for (std::string* s_Text : { &p_Plan.campaign, &p_Plan.destination, &p_Plan.leader })
+        *s_Text = GameEvents::PlainText(*s_Text, FreelancerPlan::kMaxText);
+
+    const FreelancerPlan s_Before = std::move(m_PeerPlan);
+    m_PeerPlan = std::move(p_Plan);
+
+    if (m_PeerPlan.site != FreelancerSite::Safehouse)
+        return;
+
+    if (!m_PeerPlan.destination.empty() && m_PeerPlan.destination != s_Before.destination)
+        m_World.Notify(m_PeerPlan.destination == m_OwnPlan.destination ? "You are both travelling to " + m_PeerPlan.destination + "." :
+            m_PeerName + " is getting ready to travel to " + m_PeerPlan.destination + ". Pick the same place to meet them there.");
+    else if (s_Before.site != FreelancerSite::Safehouse)
+        m_World.Notify(m_PeerName + " is in their Freelancer safehouse.");
+}
+
+// Both in Freelancer at the same place, one in a showdown and one not: two different scenes, so they
+// don't meet. Said once, or it looks like co-op not working.
+void Session::TellFreelancerGap() {
+    const SceneDesc& s_Theirs = m_Role == SessionRole::Host ? m_PeerScene : m_HostScene;
+
+    if (!m_LocalInScene || s_Theirs.Empty())
+        return;
+
+    const SceneDesc s_Mine = m_World.CurrentScene();
+    const FreelancerSite s_A = FreelancerSiteOf(s_Mine.scene), s_B = FreelancerSiteOf(s_Theirs.scene);
+
+    if (!IsFreelancer(s_A) || !IsFreelancer(s_B) || s_A == s_B || !s_Mine.SameLocationAs(s_Theirs) || m_ToldGap == s_Mine.scene + s_Theirs.scene)
+        return;
+
+    m_ToldGap = s_Mine.scene + s_Theirs.scene;
+    m_World.Notify(s_B == FreelancerSite::Showdown ? m_PeerName + " is on a showdown here and you are on an ordinary mission: the game sets the place up differently, so you can't meet." :
+        m_PeerName + " is on an ordinary mission here and you are on a showdown: the game sets the place up differently, so you can't meet.");
+}
+
+void Session::SendFreelancer() {
+    if (m_Role == SessionRole::Host && m_State == SessionState::Connected && m_Conn && m_PeerHandshaken && m_OwnFreelancer)
+        m_Conn->SendReliable(MsgType::Freelancer, Encode(MsgFreelancer { *m_OwnFreelancer }));
 }
 
 void Session::SendSceneInfo() {
@@ -1189,6 +1425,7 @@ void Session::UpdateScene() {
 
 void Session::OnSyncChanged(bool p_Synced) {
     if (p_Synced) {
+        m_TogetherIn = m_World.CurrentScene();
         m_HasLocalOutfitSent = false;
         m_HasLocalSkeletonSent = false;
         m_NextAvatarSend = 0.0;
@@ -1197,6 +1434,7 @@ void Session::OnSyncChanged(bool p_Synced) {
         if (m_HasRemoteOutfit)
             m_World.SetRemoteOutfit(m_RemoteOutfit);
 
+        ResendItems();
         Log(LogLevel::Info, "sync", "together in the mission (epoch %u, %s)", m_Epoch, m_World.CurrentScene().scene.c_str());
         m_World.Notify("Co-op active: " + m_PeerName + " is in the mission with you.");
         return;
@@ -1273,6 +1511,9 @@ void Session::UpdateAvatar(double p_Now) {
         s_State.timeMs = static_cast<uint32_t>(static_cast<uint64_t>(p_Now * 1000.0));
 
         if (m_World.GetLocalAvatar(s_State.xf)) {
+            if (!m_World.GetLocalSight(s_State.sight))
+                s_State.sight = {};
+
             m_Conn->SendUnreliable(MsgType::AvatarState, Encode(s_State));
 
             // The pose goes with the same timestamp, so both play back in step.
@@ -1326,17 +1567,165 @@ void Session::UpdateAvatar(double p_Now) {
     }
 }
 
+// An item, a door and a body can share an id.
+uint64_t Session::ItemKey(const ItemChange& p_Change) {
+    return p_Change.id ^ (static_cast<uint64_t>(p_Change.flags & (ItemFlag_Door | ItemFlag_Body)) << 56);
+}
+
+// What our player changed since the last time, written down.
+void Session::RecordItems() {
+    m_ItemScratch.clear();
+
+    if (!m_LocalInScene)
+        return;
+
+    m_World.CollectItemChanges(m_ItemScratch);
+
+    for (const auto& s_Change : m_ItemScratch) {
+        const uint64_t s_Key = ItemKey(s_Change);
+        m_Items[s_Key] = { s_Change, m_TickNow, true };
+        m_ItemGroupTouched[ItemGroup(s_Key)] = m_TickNow;
+    }
+}
+
 void Session::UpdateItems() {
-    // Only collected while synced: the first collection then reports what our player already
-    // holds, so a partner who joins late still sees those items gone.
     if (!IsSynced())
         return;
 
-    m_ItemScratch.clear();
-    m_World.CollectItemChanges(m_ItemScratch);
+    RecordItems();
 
     for (const auto& s_Change : m_ItemScratch)
-        m_Conn->SendReliable(MsgType::Item, Encode(MsgItem { m_Epoch, s_Change }));
+        m_Conn->SendReliable(MsgType::Item, Encode(MsgItem { m_Epoch, s_Change, 0 }));
+}
+
+// Together (again): everything our player last changed, with how long ago. A partner who joins late
+// sees it too.
+void Session::ResendItems() {
+    size_t s_Count = 0;
+
+    for (const auto& [s_Key, s_Item] : m_Items) {
+        if (!s_Item.ours)
+            continue;
+
+        const double s_Age = std::clamp((m_TickNow - s_Item.at) * 1000.0, 0.0, 4.0e9);
+        m_Conn->SendReliable(MsgType::Item, Encode(MsgItem { m_Epoch, s_Item.change, static_cast<uint32_t>(s_Age) }));
+        ++s_Count;
+    }
+
+    if (s_Count)
+        Log(LogLevel::Info, "sync", "%zu changes to items, doors and bodies told again", s_Count);
+}
+
+// The same in both games for the same thing in the same place. (Not which way it is turned: that is
+// rounded on its way, and can come out a hair different.)
+static uint32_t HashItem(const ItemChange& p_Change) {
+    ByteWriter s_Writer;
+    s_Writer.U64(p_Change.id);
+    s_Writer.U8(p_Change.flags);
+    s_Writer.F32(p_Change.xf.pos.x);
+    s_Writer.F32(p_Change.xf.pos.y);
+    s_Writer.F32(p_Change.xf.pos.z);
+    uint64_t s_Hash = 0xCBF29CE484222325ull;
+
+    for (const uint8_t s_Byte : s_Writer.Data())
+        s_Hash = (s_Hash ^ s_Byte) * 0x100000001B3ull;
+
+    s_Hash ^= s_Hash >> 29;
+    return static_cast<uint32_t>(s_Hash * 0xBF58476D1CE4E5B9ull >> 32);
+}
+
+std::array<uint32_t, kItemHashGroups> Session::HashItems() const {
+    std::array<uint32_t, kItemHashGroups> s_Groups {};
+
+    for (const auto& [s_Key, s_Item] : m_Items)
+        s_Groups[ItemGroup(s_Key)] += HashItem(s_Item.change);
+
+    for (size_t i = 0; i < kItemHashGroups; ++i)
+        s_Groups[i] = m_TickNow - m_ItemGroupTouched[i] < m_Config.itemHashQuiet ? 0 : std::max(1u, s_Groups[i]);
+
+    return s_Groups;
+}
+
+void Session::SendItemHashes(double p_Now) {
+    if (p_Now < m_NextItemHash)
+        return;
+
+    m_NextItemHash = p_Now + m_Config.itemHashInterval;
+    m_Conn->SendUnreliable(MsgType::ItemHashes, Encode(MsgItemHashes { m_Epoch, HashItems() }));
+}
+
+void Session::OnItemHashes(const MsgItemHashes& p_Msg) {
+    const auto s_Ours = HashItems();
+    std::array<bool, kItemHashGroups> s_Tell {};
+    size_t s_Groups = 0;
+
+    for (size_t i = 0; i < kItemHashGroups; ++i) {
+        if (!s_Ours[i] || !p_Msg.groups[i])
+            continue; // still changing: compared again later
+
+        if (s_Ours[i] == p_Msg.groups[i])
+            m_ItemGroupOff[i] = 0;
+        else if (++m_ItemGroupOff[i] >= 2) {
+            m_ItemGroupOff[i] = 0;
+            s_Tell[i] = true;
+            ++s_Groups;
+        }
+    }
+
+    if (!s_Groups)
+        return;
+
+    size_t s_Count = 0;
+
+    for (const auto& [s_Key, s_Item] : m_Items) {
+        if (!s_Tell[ItemGroup(s_Key)])
+            continue;
+
+        const double s_Age = std::clamp((m_TickNow - s_Item.at) * 1000.0, 0.0, 4.0e9);
+        m_Conn->SendReliable(MsgType::Item, Encode(MsgItem { m_Epoch, s_Item.change, static_cast<uint32_t>(s_Age), true }));
+        ++s_Count;
+    }
+
+    Log(LogLevel::Info, "sync", "items, doors and bodies differ in %zu groups: %zu told again", s_Groups, s_Count);
+}
+
+void Session::OnPeerItem(const MsgItem& p_Msg, double p_Now) {
+    // When it happened, by our clock. Our own later change to the same thing stands (it is on its way
+    // to them); too close to call, the host's does.
+    const double s_At = p_Now - p_Msg.ageMs / 1000.0 - (m_Conn ? m_Conn->Stats().pingMs / 2000.0 : 0.0);
+    constexpr double c_TooClose = 0.05;
+
+    const uint64_t s_Key = ItemKey(p_Msg.change);
+    const auto s_Have = m_Items.find(s_Key);
+
+    if (m_Items.size() >= 8192 && s_Have == m_Items.end())
+        return;
+
+    // The two games were found to differ: what the host has stands. The host takes only what it had
+    // never heard of; we don't give up a change made a moment ago, nor do again what is so already.
+    if (p_Msg.repair && s_Have != m_Items.end()) {
+        if (m_Role == SessionRole::Host || p_Now - s_Have->second.at < m_Config.itemHashQuiet || HashItem(s_Have->second.change) == HashItem(p_Msg.change))
+            return;
+
+        s_Have->second = { p_Msg.change, s_At, false };
+        m_ItemGroupTouched[ItemGroup(s_Key)] = p_Now;
+        ++m_ItemsRepaired;
+        Log(LogLevel::Info, "sync", "%016llx was not as in the host's game: put right", static_cast<unsigned long long>(p_Msg.change.id));
+        m_World.ApplyPeerItem(p_Msg.change);
+        return;
+    }
+
+    ItemRecord& s_Item = m_Items[s_Key];
+    m_ItemGroupTouched[ItemGroup(s_Key)] = p_Now;
+
+    if (s_Item.ours && s_Item.at > s_At + (m_Role == SessionRole::Host ? -c_TooClose : c_TooClose)) {
+        Log(LogLevel::Debug, "items", "%016llx: the partner's change is older than ours (%.2f s)", static_cast<unsigned long long>(p_Msg.change.id),
+            s_Item.at - s_At);
+        return;
+    }
+
+    s_Item = { p_Msg.change, s_At, false };
+    m_World.ApplyPeerItem(p_Msg.change);
 }
 
 void Session::UpdateAlerts(double p_Now) {
@@ -1364,6 +1753,216 @@ const std::vector<NpcState>& Session::Npcs() {
 // goes down too. Either game announces it; the other only applies it.
 static bool KnockedOut(const NpcState& p_Npc) { return p_Npc.Alive() && (p_Npc.flags & NpcFlag_Pacified) != 0; }
 
+// Far more than any level has: past this, ids only the partner's packets know of aren't kept.
+static constexpr size_t c_MaxTracked = 8192;
+
+// NPCs' life states. Each change is told as it happens (NpcDied, NpcKillRequest, NpcKnockedOut,
+// NpcWoke), and the partner's word stays wanted here until our copy shows it: the engine ignores the
+// call for an actor that isn't there yet or is busy, and it used to be made once ("kills don't
+// count", bodies up and about in one game). What still ends up different is found by the lists.
+NpcLife Session::LifeOf(const NpcState& p_Npc) {
+    return !p_Npc.Alive() ? NpcLife::Dead : KnockedOut(p_Npc) ? NpcLife::Down : NpcLife::Up;
+}
+
+bool Session::WantsUp(uint64_t p_Id) const {
+    const auto s_It = m_WantLife.find(p_Id);
+    return s_It != m_WantLife.end() && s_It->second.life == NpcLife::Up;
+}
+
+void Session::WantLife(uint64_t p_Id, NpcLife p_Life, const char* p_Why) {
+    if (m_WantLife.size() >= c_MaxTracked && !m_WantLife.count(p_Id))
+        return;
+
+    const auto [s_It, s_New] = m_WantLife.try_emplace(p_Id);
+
+    // Dead stays dead: a knock-out or wake-up told before the death can't take it back.
+    if (!s_New && s_It->second.life == NpcLife::Dead)
+        return;
+
+    s_It->second = { p_Life, 0.0, 0 };
+    Log(LogLevel::Debug, "npc", "%016llx should be %s here: %s", static_cast<unsigned long long>(p_Id),
+        p_Life == NpcLife::Dead ? "dead" : p_Life == NpcLife::Down ? "knocked out" : "up", p_Why);
+}
+
+void Session::UpdateLives(double p_Now) {
+    if (!IsSynced())
+        return;
+
+    for (const auto& s_Npc : Npcs()) {
+        const NpcLife s_Life = LifeOf(s_Npc);
+        const auto s_Want = m_WantLife.find(s_Npc.id);
+
+        if (s_Want != m_WantLife.end()) {
+            WantedLife& w = s_Want->second;
+
+            if (w.life == NpcLife::Up ? s_Life == NpcLife::Up : s_Life >= w.life) {
+                if (w.tries > 1)
+                    Log(LogLevel::Info, "npc", "%016llx is as in the partner's game after %d tries", static_cast<unsigned long long>(s_Npc.id), w.tries);
+
+                m_WantLife.erase(s_Want);
+            }
+            else if (p_Now >= w.nextTry) {
+                if (w.life == NpcLife::Dead)
+                    m_World.KillNpc(s_Npc.id);
+                else if (w.life == NpcLife::Down)
+                    m_World.KnockOutNpc(s_Npc.id);
+                else
+                    m_World.WakeNpc(s_Npc.id);
+
+                w.nextTry = p_Now + std::min(m_Config.lifeRetryMax, m_Config.lifeRetry * (1 << std::min(w.tries, 6)));
+
+                if (++w.tries == 5)
+                    Log(LogLevel::Warn, "npc", "%016llx still isn't as in the partner's game after %d tries (wanted %d, is %d)",
+                        static_cast<unsigned long long>(s_Npc.id), w.tries, static_cast<int>(w.life), static_cast<int>(s_Life));
+            }
+        }
+
+        // Woken up here (found by a guard, say): up in the partner's game too, and a later knock-out
+        // is news again.
+        if (s_Life == NpcLife::Down) {
+            if (!WantsUp(s_Npc.id))
+                m_DownSeen.insert(s_Npc.id);
+
+            m_UpSince.erase(s_Npc.id);
+        }
+        else if (s_Life == NpcLife::Dead) {
+            m_DownSeen.erase(s_Npc.id);
+            m_UpSince.erase(s_Npc.id);
+        }
+        else {
+            m_Doubted.erase(s_Npc.id);
+
+            if (!m_WantLife.count(s_Npc.id) && m_DeadKnown.erase(s_Npc.id))
+                m_KillRequested.erase(s_Npc.id);
+
+            if (m_DownSeen.count(s_Npc.id) && p_Now - m_UpSince.try_emplace(s_Npc.id, p_Now).first->second > 0.5) {
+                m_DownSeen.erase(s_Npc.id);
+                m_UpSince.erase(s_Npc.id);
+
+                if (!m_WantLife.count(s_Npc.id)) {
+                    m_KnownDown.erase(s_Npc.id);
+                    m_WokeAt[s_Npc.id] = p_Now;
+                    Log(LogLevel::Debug, "npc", "%016llx woke up here: told", static_cast<unsigned long long>(s_Npc.id));
+                    m_Conn->SendReliable(MsgType::NpcWoke, Encode(MsgNpcDied { m_Epoch, s_Npc.id }));
+                }
+            }
+        }
+    }
+
+    SendLives(p_Now);
+    SendItemHashes(p_Now);
+}
+
+void Session::SendLives(double p_Now) {
+    if (p_Now < m_NextLifeList)
+        return;
+
+    m_NextLifeList = p_Now + m_Config.lifeListInterval;
+    MsgNpcLives s_Msg;
+    s_Msg.epoch = m_Epoch;
+    std::vector<NpcLifeEntry> s_All;
+
+    // Deaths only once they are settled as real (see MayTellDeath), and nothing we still mean to undo.
+    for (const auto& s_Npc : Npcs()) {
+        const NpcLife s_Life = LifeOf(s_Npc);
+
+        if (!WantsUp(s_Npc.id) && ((s_Life == NpcLife::Down && m_KnownDown.count(s_Npc.id)) || (s_Life == NpcLife::Dead && m_DeadKnown.count(s_Npc.id))))
+            s_All.push_back({ s_Npc.id, s_Life });
+    }
+
+    if (s_All.empty())
+        return;
+
+    // More than fit a message: the next ones next time.
+    for (size_t i = 0; i < std::min(s_All.size(), kMaxLivesPerMsg); ++i)
+        s_Msg.npcs.push_back(s_All[(m_LifeListAt + i) % s_All.size()]);
+
+    m_LifeListAt = s_All.size() > kMaxLivesPerMsg ? (m_LifeListAt + kMaxLivesPerMsg) % s_All.size() : 0;
+    m_Conn->SendUnreliable(MsgType::NpcLives, Encode(s_Msg));
+}
+
+void Session::OnNpcWoke(uint64_t p_Id) {
+    // Dead here for a reason: stays dead, and the list tells the partner so.
+    if (m_DeadKnown.count(p_Id) || m_HostDead.count(p_Id))
+        return;
+
+    m_KnownDown.erase(p_Id);
+    m_DownSeen.erase(p_Id);
+    m_UpSince.erase(p_Id);
+    m_WokeAt[p_Id] = m_TickNow;
+    WantLife(p_Id, NpcLife::Up, "up in the partner's game");
+}
+
+// The partner's copy reads as dead with nothing having killed it: how is ours?
+void Session::OnNpcDoubt(uint64_t p_Id) {
+    for (const auto& s_Npc : Npcs()) {
+        if (s_Npc.id != p_Id)
+            continue;
+
+        const NpcLife s_Life = LifeOf(s_Npc);
+        // Ours is knocked out, and theirs died of it (drowned, say): dead in both.
+        if (s_Life == NpcLife::Down) {
+            m_DeadKnown.insert(p_Id);
+            WantLife(p_Id, NpcLife::Dead, "knocked out here, dead in the partner's game");
+        }
+
+        const MsgType s_Answer = s_Life == NpcLife::Up ? MsgType::NpcWoke :
+            m_Role == SessionRole::Host                ? MsgType::NpcDied :
+                                                         MsgType::NpcKillRequest;
+
+        if (s_Life == NpcLife::Dead)
+            m_DeadKnown.insert(p_Id);
+
+        m_Conn->SendReliable(s_Answer, Encode(MsgNpcDied { m_Epoch, p_Id }));
+        return;
+    }
+}
+
+void Session::OnNpcLives(const MsgNpcLives& p_Msg, double p_Now) {
+    std::unordered_map<uint64_t, NpcLife> s_Ours;
+
+    for (const auto& s_Npc : Npcs())
+        s_Ours[s_Npc.id] = LifeOf(s_Npc);
+
+    for (const auto& s_Theirs : p_Msg.npcs) {
+        const auto s_It = s_Ours.find(s_Theirs.id);
+
+        if (s_It == s_Ours.end())
+            continue;
+
+        if (s_It->second == NpcLife::Dead && s_Theirs.life == NpcLife::Dead)
+            m_DeadKnown.insert(s_Theirs.id);
+
+        const auto s_Woke = m_WokeAt.find(s_Theirs.id);
+        const bool s_JustWoke = s_Theirs.life == NpcLife::Down && s_Woke != m_WokeAt.end() && p_Now - s_Woke->second < 2 * m_Config.lifeOffTime;
+
+        if (s_It->second >= s_Theirs.life || m_WantLife.count(s_Theirs.id) || s_JustWoke) {
+            m_LifeOffSince.erase(s_Theirs.id);
+            continue;
+        }
+
+        if (p_Now - m_LifeOffSince.try_emplace(s_Theirs.id, p_Now).first->second < m_Config.lifeOffTime)
+            continue;
+
+        m_LifeOffSince.erase(s_Theirs.id);
+        ++m_LivesRepaired;
+        m_LastRepair = std::string(s_Theirs.life == NpcLife::Dead ? "dead" : "knocked out") + " only in the partner's game";
+        m_LastRepairAt = p_Now;
+        Log(LogLevel::Info, "npc", "%016llx was %s: put right", static_cast<unsigned long long>(s_Theirs.id), m_LastRepair.c_str());
+
+        if (s_Theirs.life == NpcLife::Dead) {
+            m_DeadKnown.insert(s_Theirs.id);
+
+            if (m_Role == SessionRole::Client)
+                m_HostDead.insert(s_Theirs.id);
+        }
+        else
+            m_KnownDown.insert(s_Theirs.id);
+
+        WantLife(s_Theirs.id, s_Theirs.life, "the partner's list");
+    }
+}
+
 bool Session::MayTellDeath(uint64_t p_Id, bool p_FirstSight, double p_Now, uint8_t p_Ours, bool& p_Decided) {
     p_Decided = false;
     const double s_Since = m_DeadSince.try_emplace(p_Id, p_Now).first->second;
@@ -1377,6 +1976,7 @@ bool Session::MayTellDeath(uint64_t p_Id, bool p_FirstSight, double p_Now, uint8
     if (s_Ours || m_World.KilledHere(p_Id)) {
         p_Decided = true;
         m_DeadSince.erase(p_Id);
+        m_DeadKnown.insert(p_Id);
         return true;
     }
 
@@ -1385,6 +1985,8 @@ bool Session::MayTellDeath(uint64_t p_Id, bool p_FirstSight, double p_Now, uint8
         m_DeadSince.erase(p_Id);
         Log(LogLevel::Info, "npc", "%016llx reads as dead here, but the partner's game runs it and nothing killed it here: not told, their game decides",
             static_cast<unsigned long long>(p_Id));
+        m_Doubted.insert(p_Id);
+        m_Conn->SendReliable(MsgType::NpcDoubt, Encode(MsgNpcDied { m_Epoch, p_Id }));
     }
 
     return false;
@@ -1413,7 +2015,7 @@ void Session::UpdateNpcsHost(double p_Now) {
                 s_It->second = false;
         }
 
-        if (KnockedOut(s_Npc) && m_KnownDown.insert(s_Npc.id).second)
+        if (KnockedOut(s_Npc) && !WantsUp(s_Npc.id) && m_KnownDown.insert(s_Npc.id).second)
             m_Conn->SendReliable(MsgType::NpcKnockedOut, Encode(MsgNpcDied { m_Epoch, s_Npc.id }));
     }
 }
@@ -1428,19 +2030,16 @@ void Session::UpdateNpcsClient(float p_Dt) {
         const bool s_Alive = s_Npc.Alive();
         const bool s_HostDead = m_HostDead.count(s_Npc.id) != 0;
 
-        if (s_HostDead) {
-            if (s_Alive && m_KillApplied.insert(s_Npc.id).second)
-                m_World.KillNpc(s_Npc.id);
-        }
-        else {
-            const auto s_Prev = m_ClientNpcAlive.find(s_Npc.id);
+        if (!s_HostDead) {
+            // Dead at first sight too: our player may have killed them while the connection was down.
+            const auto [s_Prev, s_First] = m_ClientNpcAlive.try_emplace(s_Npc.id, true);
 
             // Killed here: ask the host, who owns NPCs, to make it official (once it is ours to
             // tell: see MayTellDeath).
-            if (s_Prev != m_ClientNpcAlive.end() && s_Prev->second && !s_Alive) {
+            if (s_Prev->second && !s_Alive) {
                 bool s_Decided = false;
 
-                if (MayTellDeath(s_Npc.id, false, m_TickNow, NpcOwner_Client, s_Decided) && m_KillRequested.insert(s_Npc.id).second)
+                if (MayTellDeath(s_Npc.id, s_First, m_TickNow, NpcOwner_Client, s_Decided) && m_KillRequested.insert(s_Npc.id).second)
                     m_Conn->SendReliable(MsgType::NpcKillRequest, Encode(MsgNpcDied { m_Epoch, s_Npc.id }));
 
                 if (!s_Decided)
@@ -1453,7 +2052,7 @@ void Session::UpdateNpcsClient(float p_Dt) {
 
         m_ClientNpcAlive[s_Npc.id] = s_Alive;
 
-        if (KnockedOut(s_Npc) && m_KnownDown.insert(s_Npc.id).second)
+        if (KnockedOut(s_Npc) && !WantsUp(s_Npc.id) && m_KnownDown.insert(s_Npc.id).second)
             m_Conn->SendReliable(MsgType::NpcKnockedOut, Encode(MsgNpcDied { m_Epoch, s_Npc.id }));
     }
 }
@@ -1495,9 +2094,17 @@ void Session::UpdateLink(double p_Now) {
 
     if (p_Now - m_LinkBytesAt >= 1.0) {
         if (m_LinkBytesAt > 0.0)
-            m_SendKbps = static_cast<double>(s_Stats.bytesSent - m_LinkBytes) * 8.0 / 1000.0 / (p_Now - m_LinkBytesAt);
+        {
+            // (A new connection starts its counts again.)
+            const auto s_Rate = [&](uint64_t p_Is, uint64_t p_Was) {
+                return static_cast<double>(p_Is >= p_Was ? p_Is - p_Was : p_Is) * 8.0 / 1000.0 / (p_Now - m_LinkBytesAt);
+            };
+            m_SendKbps = s_Rate(s_Stats.bytesSent, m_LinkBytes);
+            m_ReceiveKbps = s_Rate(s_Stats.bytesReceived, m_LinkBytesIn);
+        }
 
         m_LinkBytes = s_Stats.bytesSent;
+        m_LinkBytesIn = s_Stats.bytesReceived;
         m_LinkBytesAt = p_Now;
     }
 }
@@ -1747,7 +2354,7 @@ void Session::UpdateSharedNpcs(double p_Now) {
                 AngleBetween(s_Sent->second.xf.rot, s_Npc.xf.rot) < c_NpcTurnThreshold)
                 continue;
 
-            if (!s_RefreshDue && m_HaveRemoteAvatar && Distance(m_RemoteAvatarLast.pos, s_Npc.xf.pos) > m_Config.npcFarRange &&
+            if (!s_RefreshDue && m_HaveRemoteAvatar && SeenDistance(m_RemoteAvatarLast.pos, m_RemoteSight, s_Npc.xf.pos) > m_Config.npcFarRange &&
                 (m_NpcTick + static_cast<uint32_t>(s_Npc.id)) % 4 != 0)
                 continue;
 
@@ -1779,7 +2386,7 @@ void Session::UpdateSharedNpcs(double p_Now) {
                 continue;
 
             const bool s_Had = s_Before.count(s_Npc.id) != 0;
-            const float s_D = Distance(m_RemoteAvatarLast.pos, s_Npc.xf.pos);
+            const float s_D = SeenDistance(m_RemoteAvatarLast.pos, m_RemoteSight, s_Npc.xf.pos);
 
             if (s_D < m_Config.npcPoseRange + (s_Had ? 5.f : 0.f))
                 s_Near.emplace_back(s_Had ? std::max(0.f, s_D - 3.f) : s_D, s_Npc.id);
@@ -1893,6 +2500,10 @@ void Session::PlayPair(SnapshotBuffer& p_Xf, PoseBuffer& p_Pose) {
 void Session::UpdatePuppets(double p_Now) {
     Transform s_Local;
     const bool s_HaveLocal = m_World.GetLocalAvatar(s_Local);
+    Sight s_LocalSight;
+
+    if (!m_World.GetLocalSight(s_LocalSight))
+        s_LocalSight = {};
     ++m_PuppetFrame;
 
     // (Every half second or so, logging or not: it also finds puppets that won't stay put.)
@@ -1913,7 +2524,7 @@ void Session::UpdatePuppets(double p_Now) {
         // Every frame within sight: a puppet's legs keep its last orders, so left alone for a frame
         // it walked off its path and was put back the next (placed every other frame, far ones
         // shook). Only those far beyond sight every other frame.
-        const bool s_Near = !s_HaveLocal || Distance(s_Local.pos, s_Xf.pos) < m_Config.puppetNearRange;
+        const bool s_Near = !s_HaveLocal || SeenDistance(s_Local.pos, s_LocalSight, s_Xf.pos) < m_Config.puppetNearRange;
 
         if (s_Near || (m_PuppetFrame + static_cast<uint32_t>(s_Id)) % 2 == 0) {
             m_World.SetNpcTransform(s_Id, s_Xf);

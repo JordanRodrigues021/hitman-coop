@@ -14,9 +14,11 @@ endif ()
 
 add_library(coop_core STATIC
         src/Connection.cpp
+        src/Freelancer.cpp
         src/GameEvents.cpp
         src/Interpolation.cpp
         src/Protocol.cpp
+        src/Recorder.cpp
         src/RelaySocket.cpp
         src/Session.cpp
         src/Socket.cpp
@@ -79,6 +81,8 @@ if (COOP_BUILD_TESTS)
     add_executable(coop_tests
             tests/Main.cpp
             tests/TestCore.cpp
+            tests/TestStandInPlace.cpp
+            tests/TestTreeWalk.cpp
             tests/TestGameEvents.cpp
             tests/TestSession.cpp
     )
@@ -92,5 +96,13 @@ if (COOP_BUILD_TESTS)
     if (COOP_ASAN AND MSVC)
         target_compile_options(coop_tests PRIVATE /fsanitize=address /Zi)
         target_link_options(coop_tests PRIVATE /INCREMENTAL:NO /DEBUG)
+    endif ()
+
+    # Long simulated sessions over bad links (see tests/SyncLab.cpp).
+    add_executable(coop_lab tests/SyncLab.cpp)
+    target_link_libraries(coop_lab PRIVATE coop_core)
+
+    if (MSVC)
+        target_compile_options(coop_lab PRIVATE /W4 /permissive-)
     endif ()
 endif ()

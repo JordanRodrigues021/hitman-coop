@@ -24,6 +24,12 @@ struct Transform {
     Quat rot;
 };
 
+// Where a player looks, and how much closer their scope or camera brings it (1: the plain view).
+struct Sight {
+    Vec3 forward;
+    float zoom = 1.f;
+};
+
 inline Vec3 operator+(Vec3 a, Vec3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
 inline Vec3 operator-(Vec3 a, Vec3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
 inline Vec3 operator*(Vec3 a, float s) { return { a.x * s, a.y * s, a.z * s }; }
@@ -31,6 +37,27 @@ inline Vec3 operator*(Vec3 a, float s) { return { a.x * s, a.y * s, a.z * s }; }
 inline float Length(Vec3 v) { return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z); }
 inline float Dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 inline float Distance(Vec3 a, Vec3 b) { return Length(a - b); }
+
+// How near something looks to a player: the distance, or through a scope what is left of it for
+// whatever is in the picture. Off the picture it grows by as much as it is off.
+inline float SeenDistance(const Vec3& p_From, const Sight& p_Sight, const Vec3& p_To) {
+    const Vec3 s_To = p_To - p_From;
+    const float s_Plain = Length(s_To);
+
+    if (p_Sight.zoom <= 1.25f)
+        return s_Plain;
+
+    const float s_Ahead = Dot(s_To, p_Sight.forward);
+
+    if (s_Ahead <= 0.f)
+        return s_Plain;
+
+    const float s_Off = Length(s_To - p_Sight.forward * s_Ahead);
+    const float s_HalfPicture = s_Ahead * 0.65f / p_Sight.zoom; // a 16:9 picture, 40 degrees high at 1x
+    const float s_Seen = s_Ahead / p_Sight.zoom + (s_Off > s_HalfPicture ? s_Off - s_HalfPicture : 0.f);
+    return s_Seen < s_Plain ? s_Seen : s_Plain;
+}
+
 inline Vec3 Lerp(Vec3 a, Vec3 b, float t) { return a + (b - a) * t; }
 
 inline float Dot(Quat a, Quat b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }

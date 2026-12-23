@@ -38,6 +38,12 @@ const char* MsgTypeName(MsgType p_Type) {
         case MsgType::Mark: return "Mark";
         case MsgType::Busy: return "Busy";
         case MsgType::NpcKnockedOut: return "NpcKnockedOut";
+        case MsgType::NpcWoke: return "NpcWoke";
+        case MsgType::NpcDoubt: return "NpcDoubt";
+        case MsgType::NpcLives: return "NpcLives";
+        case MsgType::ItemHashes: return "ItemHashes";
+        case MsgType::Freelancer: return "Freelancer";
+        case MsgType::FreelancerPlan: return "FreelancerPlan";
         case MsgType::PlayerState: return "PlayerState";
         case MsgType::NpcCheck: return "NpcCheck";
         case MsgType::NpcClaim: return "NpcClaim";
@@ -249,6 +255,8 @@ void MsgSceneInfo::Write(ByteWriter& w) const {
 
     for (const auto& s_Brick : scene.bricks)
         w.Str(s_Brick);
+
+    w.U8(scene.freelancer ? 1 : 0);
 }
 
 bool MsgSceneInfo::Read(ByteReader& r) {
@@ -267,6 +275,12 @@ bool MsgSceneInfo::Read(ByteReader& r) {
             return false;
     }
 
+    uint8_t s_Freelancer;
+
+    if (!r.U8(s_Freelancer) || s_Freelancer > 1)
+        return r.Fail();
+
+    scene.freelancer = s_Freelancer == 1;
     return true;
 }
 
@@ -292,10 +306,49 @@ void MsgAvatarState::Write(ByteWriter& w) const {
     w.U32(epoch);
     w.U32(timeMs);
     WriteTransform(w, xf);
+
+    // Quarters: 1 to 63.75 times.
+    const auto s_Zoom = static_cast<uint8_t>(std::clamp(std::isfinite(sight.zoom) ? sight.zoom * 4.f : 4.f, 4.f, 255.f));
+    w.U8(s_Zoom);
+
+    if (s_Zoom > 4) {
+        for (const float s_Part : { sight.forward.x, sight.forward.y, sight.forward.z })
+            w.U16(static_cast<uint16_t>(static_cast<int16_t>(std::clamp(std::isfinite(s_Part) ? s_Part : 0.f, -1.f, 1.f) * 32000.f)));
+    }
 }
 
 bool MsgAvatarState::Read(ByteReader& r) {
-    return r.U32(epoch) && r.U32(timeMs) && ReadTransform(r, xf);
+    uint8_t s_Zoom;
+
+    if (!r.U32(epoch) || !r.U32(timeMs) || !ReadTransform(r, xf) || !r.U8(s_Zoom))
+        return false;
+
+    sight = {};
+
+    if (s_Zoom <= 4)
+        return true;
+
+    float s_Parts[3];
+
+    for (float& s_Part : s_Parts) {
+        uint16_t s_Raw;
+
+        if (!r.U16(s_Raw))
+            return false;
+
+        s_Part = static_cast<int16_t>(s_Raw) / 32000.f;
+    }
+
+    // A direction is one long: anything else would make far things look near.
+    const Vec3 s_Forward { s_Parts[0], s_Parts[1], s_Parts[2] };
+    const float s_Long = Length(s_Forward);
+
+    if (s_Long < 0.9f || s_Long > 1.1f)
+        return r.Fail();
+
+    sight.forward = s_Forward * (1.f / s_Long);
+    sight.zoom = s_Zoom / 4.f;
+    return true;
 }
 
 void MsgVictimPose::Write(ByteWriter& w) const {
@@ -631,10 +684,143 @@ void MsgItem::Write(ByteWriter& w) const {
     w.U64(change.id);
     w.U8(change.flags);
     WriteTransform(w, change.xf);
+    w.U32(ageMs);
+    w.U8(repair ? 1 : 0);
 }
 
 bool MsgItem::Read(ByteReader& r) {
-    return r.U32(epoch) && r.U64(change.id) && r.U8(change.flags) && ReadTransform(r, change.xf);
+    uint8_t s_Repair = 0;
+
+    if (!r.U32(epoch) || !r.U64(change.id) || !r.U8(change.flags) || !ReadTransform(r, change.xf) || !r.U32(ageMs) || !r.U8(s_Repair) || s_Repair > 1)
+        return false;
+
+    repair = s_Repair == 1;
+    return true;
+}
+
+void MsgItemHashes::Write(ByteWriter& w) const {
+    w.U32(epoch);
+
+    for (const uint32_t s_Hash : groups)
+        w.U32(s_Hash);
+}
+
+bool MsgItemHashes::Read(ByteReader& r) {
+    if (!r.U32(epoch))
+        return false;
+
+    for (uint32_t& s_Hash : groups)
+        if (!r.U32(s_Hash))
+            return false;
+
+    return true;
+}
+
+bool FreelancerInputs::Valid() const {
+    const auto s_In = [this](FreelancerInput p_Which, int32_t p_Most) {
+        const int32_t s_Value = value[static_cast<size_t>(p_Which)];
+        return s_Value >= 0 && s_Value <= p_Most;
+    };
+    const auto s_Range = [&](FreelancerInput p_Min, FreelancerInput p_Max) {
+        return s_In(p_Min, 100) && s_In(p_Max, 100) && value[static_cast<size_t>(p_Min)] <= value[static_cast<size_t>(p_Max)];
+    };
+    return s_In(FreelancerInput::PlayerRank, 100000) && s_In(FreelancerInput::GameFlow, 100000) &&
+        s_Range(FreelancerInput::MinSafes, FreelancerInput::MaxSafes) && s_Range(FreelancerInput::MinStashes, FreelancerInput::MaxStashes) &&
+        s_Range(FreelancerInput::MinSuppliers, FreelancerInput::MaxSuppliers);
+}
+
+void MsgFreelancerPlan::Write(ByteWriter& w) const {
+    w.U8(static_cast<uint8_t>(plan.site));
+    w.Str(plan.campaign);
+    w.Str(plan.destination);
+    w.Str(plan.leader);
+
+    for (const auto* s_List : { &plan.targets, &plan.suspects }) {
+        w.U8(static_cast<uint8_t>(s_List->size()));
+
+        for (const std::string& s_Id : *s_List)
+            w.Str(s_Id);
+    }
+}
+
+bool MsgFreelancerPlan::Read(ByteReader& r) {
+    uint8_t s_Site;
+
+    if (!r.U8(s_Site) || !r.Str(plan.campaign, FreelancerPlan::kMaxText) || !r.Str(plan.destination, FreelancerPlan::kMaxText) ||
+        !r.Str(plan.leader, FreelancerPlan::kMaxText))
+        return false;
+
+    plan.site = static_cast<FreelancerSite>(s_Site);
+
+    for (auto* s_List : { &plan.targets, &plan.suspects }) {
+        uint8_t s_Count;
+
+        if (!r.U8(s_Count) || s_Count > FreelancerPlan::kMaxPeople)
+            return false;
+
+        s_List->assign(s_Count, {});
+
+        for (std::string& s_Id : *s_List)
+            if (!r.Str(s_Id, 36))
+                return false;
+    }
+
+    return plan.Valid();
+}
+
+void MsgFreelancer::Write(ByteWriter& w) const {
+    for (const int32_t s_Value : inputs.value)
+        w.U32(static_cast<uint32_t>(s_Value));
+}
+
+bool MsgFreelancer::Read(ByteReader& r) {
+    for (int32_t& s_Value : inputs.value) {
+        uint32_t s_Raw;
+
+        if (!r.U32(s_Raw))
+            return false;
+
+        s_Value = static_cast<int32_t>(s_Raw);
+    }
+
+    return inputs.Valid();
+}
+
+void MsgNpcLives::Write(ByteWriter& w) const {
+    const size_t s_Count = std::min(npcs.size(), kMaxLivesPerMsg);
+    w.U32(epoch);
+    w.U16(static_cast<uint16_t>(s_Count));
+
+    for (size_t i = 0; i < s_Count; ++i) {
+        w.U64(npcs[i].id);
+        w.U8(static_cast<uint8_t>(npcs[i].life));
+    }
+}
+
+bool MsgNpcLives::Read(ByteReader& r) {
+    uint16_t s_Count = 0;
+
+    if (!r.U32(epoch) || !r.U16(s_Count))
+        return false;
+
+    if (s_Count > kMaxLivesPerMsg)
+        return r.Fail();
+
+    npcs.resize(s_Count);
+
+    for (auto& s_Npc : npcs) {
+        uint8_t s_Life = 0;
+
+        if (!r.U64(s_Npc.id) || !r.U8(s_Life))
+            return false;
+
+        if (s_Life != static_cast<uint8_t>(NpcLife::Down) && s_Life != static_cast<uint8_t>(NpcLife::Dead))
+            return r.Fail();
+
+        s_Npc.life = static_cast<NpcLife>(s_Life);
+    }
+
+    return true;
 }
 
 void MsgAlerts::Write(ByteWriter& w) const {

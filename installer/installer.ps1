@@ -26,11 +26,8 @@ $Payload = Join-Path $PSScriptRoot "files"   # chosen for the game in Install-Mo
 $ManifestName = "HitmanCoop-install.json"
 $LogFile = $null            # Retail\HitmanCoop-install.log once the game is known
 
-# The download has a build for each game version it supports: files\ for the current game (3.290.x),
-# files-3.280\ for players who can't update past 3.280.
+# The files for the one game version supported, the newest.
 function Select-Payload([string]$Version) {
-    $Older = Join-Path $PSScriptRoot "files-3.280"
-    if ($Version -like "3.280.*" -and (Test-Path (Join-Path $Older "mods\$ModName.dll"))) { return $Older }
     return (Join-Path $PSScriptRoot "files")
 }
 
@@ -276,11 +273,11 @@ function Install-Mod([string]$Game) {
         throw "The installer's 'files' folder is missing. Extract the whole zip before running the installer."
     }
 
-    $Build = if ($Payload -like "*files-3.280") { "3.280" } else { "3.290" }
-    Say "Installing the HITMAN Co-op build for game $Build.x."
+    $Build = "3.300.1"
+    Say "Installing the HITMAN Co-op build for game $Build."
 
     if ($Info.Version -notlike "$Build*") {
-        Say "Note: there's no HITMAN Co-op build for game $($Info.Version) yet; the $Build one is installed. Co-op stays off in the game (it says so) until you update the game; the game itself runs normally."
+        Say "Note: HITMAN Co-op is for game $Build, and yours is $($Info.Version). Co-op stays off in the game (it says so) until the two match: update the game; the game itself runs normally."
     }
 
     # An existing mod loader: ours replaces it (the mod is built for this one), and it is backed up

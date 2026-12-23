@@ -6,12 +6,15 @@
 
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "coop/Session.h"
+#include "coop/StandInPlace.h"
+#include "coop/TreeWalk.h"
 
 #include "Log.h"
 #include "PartnerPuppet.h"
@@ -34,12 +37,16 @@ class IItemBase;
 // except the toast list which the render thread reads under m_ToastMutex.
 class SdkWorld final : public coop::IGameWorld {
 public:
+    SdkWorld();
+
     // coop::IGameWorld
     bool IsInScene() const override { return m_InScene; }
     bool LogEnabled(coop::LogLevel p_Level) const override { return CoopLog::On(p_Level); }
     void Log(coop::LogLevel p_Level, const char* p_Category, const std::string& p_Text) override { CoopLog::Write(p_Level, p_Category, p_Text); }
     coop::SceneDesc CurrentScene() const override { return m_Scene; }
     bool GetLocalAvatar(coop::Transform& p_Out) const override;
+    bool GetLocalSight(coop::Sight& p_Out) const override;
+    mutable int m_ZoomTold = -1; // what the log last heard: nothing yet in this mission, plain, zoomed
     bool GetLocalOutfit(coop::OutfitDesc& p_Out) const override;
     void ShowRemoteAvatar(const coop::Transform& p_Xf) override;
     void HideRemoteAvatar() override;
@@ -95,6 +102,7 @@ public:
     size_t m_PeerAlertCount = 0; // NPCs kept alert for the partner (test channel)
     void Notify(const std::string& p_Text) override;
     void KnockOutNpc(uint64_t p_Id) override;
+    void WakeNpc(uint64_t p_Id) override;
     void OnPeerChat(const std::string& p_Text, bool p_Quick) override;
     void OnPeerMark(uint64_t p_Id, const coop::Vec3& p_Pos, uint8_t p_Kind) override;
 
@@ -147,6 +155,9 @@ public:
     double m_PartnerSignalAt = -100.0;
     // Living mission targets, for the radar's target assist.
     bool m_ListTargets = false;
+    // Freelancer: the partner's own targets and suspects, shown to us too.
+    void SetPartnerPeople(const coop::FreelancerPlan& p_Plan);
+    std::string TestPartnerPeople(size_t p_Count);
 
     // What the overlay draws, gathered on the game thread each frame for the render thread.
     struct Overlay {
@@ -169,6 +180,12 @@ public:
         float signalAge = 0.f;
         float markSeconds = 20.f;
         std::vector<coop::Vec3> targets; // target assist (radar), if on
+        struct Person {
+            coop::Vec3 head, feet;
+            float distance = 0.f;
+            bool suspect = false;
+        };
+        std::vector<Person> partnerPeople; // the partner's Freelancer targets and suspects
         coop::Vec3 camera;
         coop::Vec3 cameraForward;
         coop::Vec3 cameraRight;     // the screen's right, in the world (the radar's sideways)
@@ -210,7 +227,10 @@ public:
     size_t m_PartnerChatCount = 0; // under m_ToastMutex
 
     // Called by the plugin.
+    // Before the game loads a scene, and right after it has begun to.
     void OnSceneLoading(const coop::SceneDesc& p_Scene);
+    void OnSceneLoadStarted();
+    void ReleaseTemplates();
     void OnSceneCleared();
 
     // Polls whether the local 47 now exists. Returns true on the frame the mission becomes playable.
@@ -226,6 +246,7 @@ public:
     void SetPartnerGlow(int p_Type) { m_PartnerGlow = p_Type; m_PartnerGlowAt = -100.0; }
     int PartnerGlow() const { return m_PartnerGlow < 0 ? (m_GlowColoured > 0 ? 2 : 0) : m_PartnerGlow; }
     void UpdatePartnerGlow(bool p_Show = true);
+    void UpdateLevelWalks();
     bool InstinctHeld() const;
     // Instinct set to toggle in the game's options: each press turns it on or off ([partner] instinct_toggle).
     void SetInstinctToggle(bool p_Toggle) { m_InstinctToggle = p_Toggle; }
@@ -269,6 +290,10 @@ public:
     // Test channel: KillActor on the nearest NPC with a given damage event and death behaviour,
     // then what state it ended in.
     std::string TakedownTest(int p_DamageEvent, int p_DeathBehavior);
+    // Tests: the mission's targets with their ids; one of them killed by our 47.
+    std::string DescribeTargets() const;
+    std::string KillTest(uint64_t p_Id);
+    std::string RoomTest() const; // what is around our 47, for the stand-in to step aside to
     std::string DescribeNearestNpc() const;
     std::string DescribeVictim() const;
     std::string KnockOutTest(uint32_t p_DeathType, uint32_t p_DeathContext);
@@ -304,6 +329,16 @@ public:
     bool m_DoorsFound = false;
     double m_DoorsSearchAt = 0.0;
     void FindDoors();
+    void BeginFindDoors();
+    void DropLevelWalks();
+    void StepFindDoors(double p_Ms);
+    bool StepGlow(double p_Ms);
+    bool ColourGlow(const ZEntityRef& p_Ref);
+    struct LevelWalks;
+    std::shared_ptr<LevelWalks> m_Walks;
+    // The partner's doors and items from before ours were found.
+    static constexpr size_t c_MostEarlyItems = 1024;
+    std::vector<coop::ItemChange> m_EarlyItems;
     void CollectDoorChanges(std::vector<coop::ItemChange>& p_Out);
     void ApplyPeerDoor(const coop::ItemChange& p_Change);
     void ForEachSceneEntity(const std::function<void(uint64_t, const ZEntityRef&)>& p_Do) const;
@@ -338,6 +373,12 @@ public:
     // Bodies we put down for the partner (their kill or knock-out, shown here): where theirs
     // lies is where ours should.
     std::unordered_set<uint64_t> m_DownForPartner;
+    // Knocked out NPCs that read as down: when last (see GotUp).
+    std::unordered_map<uint64_t, double> m_LayDown;
+    bool GotUp(uint64_t p_Id, ZActor* p_Actor);
+    void FindWhoGotUp();
+    double m_NextGotUpCheck = 0.0;
+    void ForgetDown(uint64_t p_Id, ZActor* p_Actor);
 
     // A body put where the partner has theirs: dragged on their screen (followed frame by frame),
     // or left lying somewhere else than ours fell. Pulled there by pushes on its ragdoll (nothing
@@ -350,6 +391,8 @@ public:
         double lastHeld = -100.0;  // the partner's stream last placed it (a drag)
         enum Stage { Held, Settling, Waiting } stage = Held; // Waiting: a retry after a pull that stalled
         bool hiddenMove = false;   // moved out of sight (no one near): shown once it lies there
+        bool placed = false;       // its rigid bodies were moved (RagdollMover), not pushed
+        double jumpedAt = -1.0; // when it was last moved a long way at once
         bool drag = false;
         coop::Vec3 prev {}, vel {};
         bool hasPrev = false;
@@ -494,6 +537,7 @@ public:
     bool m_StandInWeapon = false;
     mutable double m_HeldCheckAt = 0.0;
     mutable std::string m_HeldItem;
+    mutable bool m_HeldScoped = false; // the weapon in hand has a scope
     mutable std::string m_BackItem; // on our 47's back (see LocalHeldItem)
     std::string m_BackItemSent;
     double m_BackItemSentAt = -100.0;
@@ -528,11 +572,14 @@ public:
     bool KilledHere(uint64_t p_Id) const override;
     // The game's Kill events of the last seconds, by the victim's name (the event has no id).
     std::unordered_map<std::string, double> m_KillEventsByName;
+    std::unordered_set<uint64_t> m_KilledHere; // by a kill event of this game, whenever
     // Test channel: every bone of the stand-in gets an identity rotation, to see the override.
     void SetPoseIdentity(bool p_On) { m_PoseIdentity = p_On; m_Mirror = p_On; }
     // Once a frame on the game thread: points the pose hook at the local 47 and the stand-in.
     void UpdatePoses();
     std::string BodyMoveTest(const std::string& p_Arg);
+    std::string WakeTest();
+    std::unordered_set<uint64_t> m_TestNpcsTried;
     std::string BodyProbeStart(const std::string& p_Arg);
     void SetBodyMoveMode(int p_Mode) { m_BodyMoveMode = p_Mode; m_BodiesStuck = false; }
     std::string DescribeVictims() const;
@@ -568,6 +615,7 @@ public:
     void SetClock(double p_Now) { m_Now = p_Now; }
 
     static bool IsMissionScene(const std::string& p_Scene);
+    bool IsSniperMap() const; // Sniper Assassin
     static coop::Transform ToTransform(const SMatrix& p_Matrix);
     static SMatrix ToMatrix(const coop::Transform& p_Xf);
 
@@ -629,6 +677,19 @@ private:
     int m_RemoteVictimRig = 0; // 0: not checked yet, 1: its skeleton fits the pose, -1: it doesn't
     int m_RemoteVictimRigDiffer = 0;
     std::unordered_set<ZActor*> m_RigRejected; // test only
+    // Not inside our own 47, and not before our scope (coop/StandInPlace.h). Only what we see.
+    coop::Transform BesideUs(const coop::Transform& p_Sent);
+    bool CanStandAt(coop::Vec3 p_From, coop::Vec3 p_Place, std::string* p_Why = nullptr) const;
+    void KeepOutOfSight(coop::Vec3 p_Feet);
+    void ShowStandInBody(bool p_Shown);
+    coop::StepAside m_StepAside;
+    double m_StepAsideAt = -1.0;
+    double m_SteerFineAt = 0.0; // the walking stand-in was last near enough to where it should be
+    bool m_SteerHeld = false; // its AI doesn't keep it where the partner stands: we do
+    coop::Vec3 m_SteerHeldAt;
+    bool m_SteppedAside = false;
+    bool m_InOurSight = false;
+    double m_SightCheckAt = 0.0;
     coop::Transform m_PartnerSentXf; // where the partner said they are, before the stand-in follows
     bool m_HasPartnerSentXf = false;
 
@@ -646,6 +707,8 @@ private:
     std::vector<coop::Vec3> m_NoiseSpots;
     // Each NPC's repository id (the game's own events name NPCs by it), and back.
     mutable std::unordered_map<std::string, uint64_t> m_NpcByRepo;
+    std::vector<std::string> m_PartnerTargets, m_PartnerSuspects; // by repository id
+    bool m_PartnerPeopleFixed = false; // made up by a test
     mutable double m_NpcByRepoAt = -100.0;
     mutable size_t m_NpcByRepoFor = 0;
     mutable const char* m_RepoProperty = nullptr;
@@ -696,7 +759,7 @@ private:
     bool m_GuardOnSpawn = true; // test: off with "noguards", added later with "guards"
     ZEntityRef m_PartnerAi;
     ZEntityRef m_PartnerUnseen;
-    // Their templates, loaded once and kept for good (see SpawnQn, OnSceneCleared).
+    // Their templates, loaded once a scene (see SpawnQn, OnSceneCleared).
     struct QnFactories {
         TResourcePtr<ZTemplateEntityBlueprintFactory> blueprint;
         TResourcePtr<ZTemplateEntityFactory> factory;
@@ -704,6 +767,10 @@ private:
     };
     QnFactories m_AiFactories;
     QnFactories m_UnseenFactories;
+    static bool BuildQn(const char* p_Json, QnFactories& p_Keep);
+    bool SignalAction(ZEntityRef p_Action, uint32_t p_Pin, int32_t p_Type);
+    bool m_ActionInfoTold = false;
+    int m_GlowLooks = 0;
     static ZEntityRef SpawnQn(const char* p_Json, const char* p_Name, ZEntityRef p_Parent, QnFactories& p_Keep);
     int m_PartnerRig = 0; // 0: skeletons not compared yet, 1: compared (m_BoneMap)
     std::vector<int32_t> m_RigParents; // the stand-in's skeleton
@@ -755,7 +822,7 @@ private:
     float m_PartnerSpeed = 0.f;
     coop::Vec3 m_PartnerVelocity {};
     PartnerPuppet m_Puppet;
-    // Held for the whole game, so the template stays loaded and is only requested once.
+    // Held as long as the scene, so the template is only requested once in it (see ReleaseTemplates).
     // (ZResourcePtr has no safe copy-assignment, so it is never reassigned.)
     TResourcePtr<ZTemplateEntityFactory> m_PartnerTemplate;
     bool m_PartnerTemplateRequested = false;

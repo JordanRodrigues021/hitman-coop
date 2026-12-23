@@ -2,22 +2,19 @@
 # Copyright (C) 2026 Jordan Rodrigues. GPL-3.0 with additional terms, see LICENSE: keep this notice and
 # the author credit, and don't publish a changed copy as your own work or under the HITMAN Co-op name.
 
-# Assembles the player downloads, one installer for every game version HITMAN Co-op supports:
-#   files\        the build for the current game (3.290.x): _build, ZHMModSDK 4.2.1's loader
-#   files-3.280\  the build for game 3.280.x: _build-3280 (-DCOOP_SDK=4.1.1), ZHMModSDK 4.1.1's loader
-# installer.ps1 / installer.sh install the one for the game they find. Out come, in _dist:
+# Assembles the player downloads, for the newest game version only:
+#   files\        the build for the current game (3.300.1): _build, ZHMModSDK 4.2.1's loader
+# Out come, in _dist:
 #   HitmanCoop-<v>.zip              Windows: extract, run HitmanCoop-Setup.exe (installer.ps1 for scripts)
 #   HitmanCoop-Setup-<v>.exe        Windows: the same files in a one-file windowed setup
 #   SHA256SUMS.txt                  every download's SHA-256
 #   HitmanCoop-<v>-linux.tar.gz     Linux / Steam Deck (Proton): extract, bash installer.sh
-#   update-<v>\                     the self-updater's files: update.txt + the 3.290 files, and
-#                                   update-3.280.txt + game-3.280\ (see BUILDING.md, "Releasing")
-#   tools\package.ps1 [-Version 0.13.95] [-No3280]   (the version defaults to the one in plugin/Src/CoopText.h)
+#   update-<v>\                     the self-updater's files: update.txt + the files
+#                                   (see BUILDING.md, "Releasing")
+#   tools\package.ps1 [-Version 0.13.95]   (the version defaults to the one in plugin/Src/CoopText.h)
 param(
     [string]$Version = "",
     [string]$OutDir = (Join-Path $PSScriptRoot "..\_dist"),
-    # Leaves the 3.280 build out (a quick build of the current one only).
-    [switch]$No3280,
     # Where the mod's updater downloads this version's files from (see plugin/Src/Updater.h).
     [string]$UpdateBase = "https://raw.githubusercontent.com/JordanRodrigues021/hitman-coop/updates/",
     # Code signing (see BUILDING.md, "Signing"): what antivirus and SmartScreen trust. Either a
@@ -38,11 +35,8 @@ $OutDir = (Resolve-Path $OutDir).Path
 
 # Each build: where it was built, its SDK's release files, and the folder it goes in.
 $Builds = @(
-    @{ Game = "3.290"; BuildDir = "_build"; Sdk = "_deps\sdk-release"; SdkName = "v4.2.1"; Folder = "files" }
+    @{ Game = "3.300.1"; BuildDir = "_build"; Sdk = "_deps\sdk-release"; SdkName = "v4.2.1"; Folder = "files" }
 )
-if (-not $No3280) {
-    $Builds += @{ Game = "3.280"; BuildDir = "_build-3280"; Sdk = "_deps\old-4.1.1\sdk-release"; SdkName = "v4.1.1"; Folder = "files-3.280" }
-}
 
 function Read-Text([string]$Path) { [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($Path)) }
 
@@ -207,9 +201,7 @@ foreach ($File in $Zip, $Setup, $Tar) {
 
 # The self-update: for each build a manifest (version, each file the installer puts in the game's
 # Retail folder with its size and SHA-256, what's new) and those files under their own names. The
-# mod reads the one for the game it runs on (update.txt, or update-3.280.txt on game 3.280), so a
-# player whose game moves on gets the right build by itself. The manifests go on the release and
-# the updates branch; the files on the updates branch (the 3.280 ones in game-3.280/).
+# manifest goes on the release and the updates branch; the files on the updates branch.
 $WhatsNew = Join-Path $Root "installer\WHATSNEW.txt"
 if (-not (Test-Path $WhatsNew)) { throw "installer\WHATSNEW.txt (what's new in $Version, shown in game after an update) is missing." }
 $Notes = (Get-Content $WhatsNew -Raw -Encoding UTF8).Trim()
@@ -220,10 +212,9 @@ Remove-Item $Update -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $Update | Out-Null
 
 foreach ($B in $Builds) {
-    $Main = $B.Game -eq "3.290"
-    $Into = if ($Main) { $Update } else { Join-Path $Update "game-$($B.Game)" }
-    $Base = if ($Main) { $UpdateBase } else { "$($UpdateBase)game-$($B.Game)/" }
-    $Manifest = if ($Main) { "update.txt" } else { "update-$($B.Game).txt" }
+    $Into = $Update
+    $Base = $UpdateBase
+    $Manifest = "update.txt"
     New-Item -ItemType Directory -Force $Into | Out-Null
     $Files = (Resolve-Path (Join-Path $Stage $B.Folder)).Path.TrimEnd("\")
     $Lines = @("version $Version", "base $Base")

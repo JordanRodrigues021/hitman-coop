@@ -52,7 +52,12 @@ namespace HitmanCoopSetup
 
         public string Build
         {
-            get { return Version.StartsWith("3.280.") ? "3.280" : "3.290"; }
+            get { return "3.300.1"; }
+        }
+
+        public bool IsSupported
+        {
+            get { return Version == Build || Version.StartsWith(Build + "."); }
         }
 
         public string Retail
@@ -271,14 +276,7 @@ namespace HitmanCoopSetup
 
         public static string FilesFor(string build)
         {
-            string older = Path.Combine(Dir, "files-3.280");
-            if (build == "3.280" && File.Exists(Path.Combine(older, "mods", "HitmanCoop.dll"))) return older;
             return Path.Combine(Dir, "files");
-        }
-
-        public static bool HasBuild(string build)
-        {
-            return build == "3.290" || File.Exists(Path.Combine(Dir, "files-3.280", "mods", "HitmanCoop.dll"));
         }
 
         public static void CleanUp()
@@ -578,13 +576,13 @@ namespace HitmanCoopSetup
 
             string retail = game.Retail;
             string payload = Payload.FilesFor(game.Build);
-            string build = payload.EndsWith("files-3.280", StringComparison.OrdinalIgnoreCase) ? "3.280" : "3.290";
+            string build = game.Build;
 
             log("Game: HITMAN World of Assassination " + game.Version + " (" + game.Store + ") in " + game.Path);
-            log("Installing the HITMAN Co-op " + Program.Version + " build for game " + build + ".x.");
+            log("Installing the HITMAN Co-op " + Program.Version + " build for game " + build + ".");
 
-            if (!game.Version.StartsWith(build + "."))
-                log("Note: there's no HITMAN Co-op build for game " + game.Version + "; the " + build + " one is installed. Co-op stays off in the game (it says so) until the game is updated.");
+            if (!game.IsSupported)
+                log("Note: HITMAN Co-op is for game " + build + ", and yours is " + game.Version + ". Co-op stays off in the game (it says so) until the two match: update the game.");
 
             progress(5, "Checking your game");
 

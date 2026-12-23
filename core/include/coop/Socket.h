@@ -43,9 +43,14 @@ public:
 
     // Non-blocking. Returns the datagram size, or -1 when nothing is waiting.
     virtual int RecvFrom(Endpoint& p_From, uint8_t* p_Buffer, size_t p_Capacity) = 0;
+
+    // How long the datagram RecvFrom returned last had been waiting here, in seconds (0: not known).
+    virtual double LastWaited() const { return 0.0; }
 };
 
-// Winsock UDP socket. Bind port 0 to get an ephemeral port.
+// Winsock UDP socket. Bind port 0 to get an ephemeral port. A thread of its own does the sending and
+// receiving: the game's frame only touches two queues, and what arrives during a long frame or a load
+// is taken (and its time noted) when it arrives.
 class UdpSocket final : public IDatagramSocket {
 public:
     ~UdpSocket() override;
@@ -54,14 +59,23 @@ public:
 
     bool SendTo(const Endpoint& p_To, const uint8_t* p_Data, size_t p_Size) override;
     int RecvFrom(Endpoint& p_From, uint8_t* p_Buffer, size_t p_Capacity) override;
+    double LastWaited() const override { return m_LastWaited; }
 
     uint16_t LocalPort() const { return m_Port; }
 
+    // Sent to p_To by the socket's own thread whenever nothing else has gone out for p_Every seconds:
+    // whoever is there goes on hearing from us while the game stands still in a load.
+    void KeepAlive(const Endpoint& p_To, const uint8_t* p_Data, size_t p_Size, double p_Every);
+
 private:
-    UdpSocket() = default;
+    struct Worker;
+
+    UdpSocket();
 
     uintptr_t m_Socket = ~static_cast<uintptr_t>(0);
     uint16_t m_Port = 0;
+    double m_LastWaited = 0.0;
+    std::unique_ptr<Worker> m_Worker;
 };
 
 // One socket over up to three transports: relay endpoints go to p_Relay, Steam ones to p_Steam,
@@ -89,13 +103,17 @@ public:
             if (s_Socket) {
                 const int s_Size = s_Socket->RecvFrom(p_From, p_Buffer, p_Capacity);
 
-                if (s_Size >= 0)
+                if (s_Size >= 0) {
+                    m_LastWaited = s_Socket->LastWaited();
                     return s_Size;
+                }
             }
         }
 
         return -1;
     }
+
+    double LastWaited() const override { return m_LastWaited; }
 
     bool HasSteam() const { return m_Steam != nullptr; }
 
@@ -104,6 +122,7 @@ private:
     std::unique_ptr<IDatagramSocket> m_Relay;
     std::unique_ptr<IDatagramSocket> m_Steam;
     int m_Next = 0;
+    double m_LastWaited = 0.0;
 };
 
 // Resolves "host", "host:port", "a.b.c.d:port", or "steam:<SteamID64>" (a Steam friend). Uses

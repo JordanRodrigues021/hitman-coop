@@ -7,41 +7,24 @@
 - CMake 3.20+ (it comes with Visual Studio).
 - PowerShell 5.1+, Python 3.10+ (tests, relay).
 
-## Two builds, one download
+## One game version: the newest
 
-HITMAN Co-op is built twice, once for each game version it supports, because each needs its own
-ZHMModSDK (the SDK finds the game's code and data by version):
-
-| Folder        | Game     | ZHMModSDK | Configure with                                   |
-|---------------|----------|-----------|--------------------------------------------------|
-| `_build`      | 3.290.x  | 4.2.1     | `-DZHMMODSDK_DEVPKG_DIR=_deps/devpkg`            |
-| `_build-3280` | 3.280.x  | 4.1.1     | `-DCOOP_SDK=4.1.1 -DZHMMODSDK_DEVPKG_DIR=_deps/old-4.1.1/devpkg` |
-
-The code sees `COOP_SDK_VERSION` (40201 or 40101) and `COOP_GAME_TARGET` ("3.290", "3.280");
-`plugin/Src/SdkCompat.h` gives both SDKs the same names where they differ. Anything new must
-build in both. A build started on the wrong game version keeps co-op off and says so (it never
-crashes on fields that moved); `[general] any_game_version = true` overrides that for testing.
-(`-DCOOP_SDK=4.0.0-rc.1`, game 3.240, is started but doesn't build yet: that SDK lacks a lot.)
-
-The download holds both: `files/` and `files-3.280/`. `installer.ps1` (and the setup window,
-which runs it) and `installer.sh` read the game's `HITMAN3.exe` version and install the build for
-it. The self-updater reads the update file for the game version it runs on (`update.txt`, or
-`update-3.280.txt` on 3.280), and reinstalls when the wrong build is in: a player who updates the
-game gets switched to the right build by itself.
+The mod is built against ZHMModSDK 4.2.1 and runs on the newest game version only (`COOP_GAME_TARGET`
+in `plugin/Src/CoopText.h`). On any other, co-op stays off and says why (`[general] any_game_version =
+true` overrides it, for testing). After a game update: check the patterns
+(`tools/check-sdk-patterns.py <HITMAN3.exe>`), run the in-game tests, then raise the version there, in
+`tools/package.ps1` and in the installers.
 
 ## Steps
 
 ```powershell
-# 1. Download ZHMModSDK v4.2.1 and v4.1.1 (developer packages + releases) and DirectX-Headers, SHA-256 checked
+# 1. Download ZHMModSDK v4.2.1 (developer packages + releases) and DirectX-Headers, SHA-256 checked
 ./tools/fetch-sdk.ps1
 
-# 2. Configure, build and install both builds
+# 2. Configure, build and install
 cmake -S . -B _build -G "Visual Studio 17 2022" -A x64 -DZHMMODSDK_DEVPKG_DIR="$PWD/_deps/devpkg"
 cmake --build _build --config RelWithDebInfo
 cmake --install _build --config RelWithDebInfo --prefix _build/install
-cmake -S . -B _build-3280 -G "Visual Studio 17 2022" -A x64 -DCOOP_SDK=4.1.1 -DZHMMODSDK_DEVPKG_DIR="$PWD/_deps/old-4.1.1/devpkg"
-cmake --build _build-3280 --config RelWithDebInfo
-cmake --install _build-3280 --config RelWithDebInfo --prefix _build-3280/install
 
 # 3. Check the DLL will load next to the shipped SDK (exports, imports, SDK ABI, no VC++ runtime)
 ./tools/check-dll.ps1
@@ -66,16 +49,15 @@ message changes, so mismatched versions refuse each other with a clear message.
 
 ## Releasing
 
-A release has the setup, the zip, the Linux tarball and the two update manifests
-(`update.txt`, `update-3.280.txt`), labelled, with the checksums in the notes. All of
-`_dist/update-<version>/` (the manifests, the 3.290 game files, and `game-3.280/` with the 3.280
-ones) also goes on the repo's `updates` branch, one commit replacing the last, with the branch's
+A release has the setup, the zip, the Linux tarball and the update manifest
+(`update.txt`), labelled, with the checksums in the notes. All of
+`_dist/update-<version>/` (the manifest and the game files) also goes on the repo's `updates` branch, one commit replacing the last, with the branch's
 own README saying it's not for players. The mod reads its manifest from that branch first
 (GitHub's raw file server) and from the latest release only if that fails: on a player's
 connection Windows couldn't reach the server GitHub sends release downloads to.
 
 ```powershell
-# in a fresh folder: the files of _dist/update-<version>/ (game-3.280/ included), plus that README
+# in a fresh folder: the files of _dist/update-<version>/, plus that README
 git init -b updates; git add -A; git commit -m "Update files for HITMAN Co-op <version>"
 git push --force https://github.com/JordanRodrigues021/hitman-coop.git updates
 ```
@@ -190,7 +172,7 @@ pattern, so they survive game updates and never leave a changed executable on di
   simulated networks included. Fast; run after every change.
 - `python -I tools/gametest/gametest.py <scenarios>`: results (report.md, report.json, logs,
   status timeline, screenshots) in `tools/gametest/results/<time>/`.
-  - `installers`, no game: fake 3.290 and 3.280 game folders (another mod already in), both
+  - `installers`, no game: fake 3.300.1 and 3.290.1 game folders (another mod already in), both
     installers (the Linux one through WSL): the right build goes in, uninstall restores the folder.
   - `netsim`, no game: the connection test's host mode and the bot through a local relay adding
     60 ms each way, jitter and 3% loss: NPC hand-over, puppets following the bot's NPCs, the sync
@@ -247,5 +229,4 @@ the core tests, the Linux installer's syntax), and the downloads show up as a wo
 
 Change `$SdkVersion` and both SHA-256 values in `tools/fetch-sdk.ps1`. Get the digests from
 `gh api repos/OrfeasZ/ZHMModSDK/releases/tags/<tag> --jq '.assets[] | .name + " " + .digest'`.
-Then rebuild and rerun the core tests. When the game updates, the build for the version before
-can stay as another `COOP_SDK` (as 4.1.1 did for 3.280).
+Then rebuild and rerun the core tests. Only the newest game version is supported.

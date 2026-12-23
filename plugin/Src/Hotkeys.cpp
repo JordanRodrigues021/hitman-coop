@@ -34,6 +34,7 @@ namespace {
         { "signal_look", "Signal: look here", "Signals", "" },
         { "toggle_hud", "Show / hide the HUD", "Display", "" },
         { "toggle_radar", "Show / hide the radar", "Display", "" },
+        { "toggle_debug", "Show / hide the sync details (for bug reports)", "Display", "" },
         { "hide_overlay", "Hide everything (screenshot mode)", "Display", "" },
         { "open_window", "Open / close the CO-OP window", "Display", "F2" },
     };
@@ -117,6 +118,37 @@ namespace {
 }
 
 const Hotkeys::Info& Hotkeys::Describe(Action p_Action) { return c_Actions[static_cast<int>(p_Action)]; }
+
+std::string Hotkeys::Shown(const Bind& p_Bind) {
+    static constexpr struct {
+        const char* name;
+        const char* shown;
+    } c_Shown[] = {
+        { "MIDDLE", "Middle mouse" }, { "RIGHTMOUSE", "Right mouse" }, { "MOUSE4", "Mouse 4" }, { "MOUSE5", "Mouse 5" }, { "DECIMAL", "Num ." },
+        { "ADD", "Num +" }, { "SUBTRACT", "Num -" }, { "MULTIPLY", "Num *" }, { "DIVIDE", "Num /" }, { "PAGEUP", "Page up" }, { "PAGEDOWN", "Page down" },
+        { "CAPSLOCK", "Caps lock" }, { "SCROLLLOCK", "Scroll lock" }, { "SEMICOLON", ";" }, { "EQUALS", "=" }, { "COMMA", "," }, { "MINUS", "-" },
+        { "PERIOD", "." }, { "SLASH", "/" }, { "BACKQUOTE", "`" }, { "LEFTBRACKET", "[" }, { "BACKSLASH", "\\" }, { "RIGHTBRACKET", "]" },
+        { "CTRL", "Ctrl" }, { "SHIFT", "Shift" }, { "ALT", "Alt" },
+    };
+    const std::string s_Name = Name(p_Bind);
+    std::string s_Out;
+
+    for (size_t i = 0; i < s_Name.size();) {
+        const size_t s_End = std::min(s_Name.find('+', i), s_Name.size());
+        std::string s_Part = s_Name.substr(i, s_End - i);
+        const auto s_It = std::find_if(std::begin(c_Shown), std::end(c_Shown), [&](const auto& n) { return s_Part == n.name; });
+
+        if (s_It != std::end(c_Shown))
+            s_Part = s_It->shown;
+        else if (s_Part.rfind("NUMPAD", 0) == 0)
+            s_Part = "Num " + s_Part.substr(6);
+
+        s_Out += (s_Out.empty() ? "" : " + ") + s_Part;
+        i = s_End + 1;
+    }
+
+    return s_Out;
+}
 
 std::string Hotkeys::Name(const Bind& p_Bind) {
     const std::string s_Key = KeyName(p_Bind.vk);

@@ -116,9 +116,21 @@ public:
             m_Delay += std::clamp(m_TargetDelay - m_Delay, -s_MaxStep, s_MaxStep);
         }
 
+        const double s_Wanted = p_Now - m_AppliedOffset - m_Delay;
+
+        // Several packets lost in a row: playback ran out and held still. Going straight to where it
+        // should be by now showed as a jump, so it runs on from where it stopped, faster, until it
+        // has caught up. After a long gap (a loading screen, a stream sent only on change) it doesn't.
+        if (m_HasSampled && s_Wanted > m_Played && s_Wanted - m_Played < c_CatchUpMost)
+            m_Played = std::min(s_Wanted, m_Played + std::max(0.0, p_Now - m_LastSampleTime) * c_CatchUpSpeed);
+        else
+            m_Played = s_Wanted;
+
+        // Nothing newer to show: it waits there.
+        const double s_Target = m_Played;
+        m_Played = std::min(m_Played, m_Snapshots.back().senderTime);
         m_HasSampled = true;
         m_LastSampleTime = p_Now;
-        const double s_Target = p_Now - m_AppliedOffset - m_Delay;
 
         if (s_Target <= m_Snapshots.front().senderTime) {
             p_Out = m_Snapshots.front().value;
@@ -160,6 +172,8 @@ private:
         T value;
     };
 
+    static constexpr double c_CatchUpMost = 0.5;  // seconds behind that are caught up; more is skipped
+    static constexpr double c_CatchUpSpeed = 1.6; // times real time while catching up
     static constexpr double c_LateMemory = 6.0; // seconds for a late burst to fade by e
 
     double m_Delay;
@@ -183,6 +197,7 @@ private:
     bool m_HasApplied = false;
     double m_AppliedOffset = 0.0;
     double m_LastSampleTime = 0.0;
+    double m_Played = 0.0; // the sender time shown last
 };
 
 using SnapshotBuffer = TimedBuffer<Transform>;

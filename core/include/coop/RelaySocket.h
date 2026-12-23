@@ -30,13 +30,22 @@ struct RelayState {
 // (Endpoint::Relay), and the server forwards packets between them.
 class RelaySocket final : public IDatagramSocket {
 public:
-    static std::unique_ptr<RelaySocket> Host(const Endpoint& p_Server, std::string& p_Error);
+    // Seconds. The server drops whoever it hasn't heard from for 20.
+    struct Timing {
+        double ping = 2.0;
+        double keepAlive = 4.0;      // with the game standing still
+        double serverTimeout = 12.0; // nothing from the server for this long: gone
+    };
+
+    static std::unique_ptr<RelaySocket> Host(const Endpoint& p_Server, std::string& p_Error, const Timing& p_Timing);
+    static std::unique_ptr<RelaySocket> Host(const Endpoint& p_Server, std::string& p_Error) { return Host(p_Server, p_Error, Timing()); }
     static std::unique_ptr<RelaySocket> Join(const Endpoint& p_Server, const std::string& p_Code, std::string& p_Error);
 
     bool SendTo(const Endpoint& p_To, const uint8_t* p_Data, size_t p_Size) override;
 
     // Also runs the relay's own timers (registration retries, keepalives), so call it regularly.
     int RecvFrom(Endpoint& p_From, uint8_t* p_Buffer, size_t p_Capacity) override;
+    double LastWaited() const override { return m_Socket->LastWaited(); }
 
     // Shared, so it can still be read after the session drops the socket (for example to show
     // why it failed). Only touch it on the thread that ticks the session.
@@ -49,6 +58,8 @@ private:
     RelaySocket() = default;
 
     void Pump();
+    void CheckServer();
+    void KeepRegistered();
     void SendControl(uint8_t p_Type, const uint8_t* p_Body, size_t p_Size, bool p_Pad);
     void SendHello();
     void HandleControl(uint8_t p_Type, const uint8_t* p_Body, size_t p_Size);
@@ -56,6 +67,7 @@ private:
 
     std::unique_ptr<UdpSocket> m_Socket;
     Endpoint m_Server;
+    Timing m_Timing;
     bool m_IsHost = false;
     std::string m_JoinCode;
     uint32_t m_Nonce = 0;

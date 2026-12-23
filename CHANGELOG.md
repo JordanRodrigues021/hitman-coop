@@ -3,6 +3,21 @@
 All notable changes to HITMAN Co-op, created by **Jordan Rodrigues**.
 Both players always need the same version.
 
+## 0.16.0 beta (2026-12-23): game 3.300.1, a new look, campaign and sniper maps
+
+For testers, and only for game 3.300.1. Both players need it (network protocol 20: it doesn't connect
+to 0.15.0). 0.15.0 stays the stable release and doesn't update to this by itself. The full list is in
+[installer/WHATSNEW.txt](installer/WHATSNEW.txt).
+
+- Starting a second map after playing one together no longer closes the game.
+- A guest is taken to the mission the host is in.
+- Items the partner takes, and marks on walls, work again on 3.300.1.
+- The CO-OP menu, overlay and notifications are redesigned.
+- Bodies follow the partner exactly; kills, knock-outs, items, doors and switches settle to the same in both games.
+- Sniper Assassin: the same guards for both, a scope counts as one, the partner is never in front of it.
+- Freelancer (not yet played in a real campaign): the partner's plan and targets, own loot for everyone.
+- No more hitches of up to a third of a second on big maps.
+
 ## 0.15.0 (2026-12-01): made for game 3.300, with Steam invites
 
 Both players need 0.15.0 (network protocol 19: it doesn't connect to 0.14.0). 0.14.0 updates itself

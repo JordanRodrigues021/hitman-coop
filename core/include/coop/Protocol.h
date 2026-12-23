@@ -4,11 +4,13 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include "Bytes.h"
+#include "Freelancer.h"
 #include "Math.h"
 
 namespace coop {
@@ -19,9 +21,10 @@ namespace coop {
 // 10: player status (alerts, menus, mission stats), mark kinds, what a loading partner loads.
 // 11: the host's mod version in Welcome, a player's colour and "away" in their status.
 // 16: NPC poses carry only the bones that changed (MsgNpcPose); item and body rest places.
+// 20: 0.16.0 (NPCs' life states put right: wake-ups, doubts and the list of who is down).
 // 19: 0.15.0 (Steam addresses, NPC ownership ranges, deaths told by the game that killed): 0.14.0 can't
 //     join it (it would share NPCs by other rules), and updates itself.
-constexpr uint32_t kProtocolVersion = 19;
+constexpr uint32_t kProtocolVersion = 20;
 
 constexpr uint16_t kDefaultPort = 47047;
 constexpr size_t kMaxPacketSize = 1200;
@@ -63,6 +66,12 @@ enum class MsgType : uint8_t {
     PlayerState,
     NpcCheck,
     NpcClaim,
+    NpcWoke,
+    NpcDoubt,
+    NpcLives,
+    ItemHashes,
+    Freelancer,
+    FreelancerPlan,
     Count,
 };
 
@@ -72,6 +81,9 @@ struct SceneDesc {
     std::string scene;
     std::vector<std::string> bricks;
     std::string codename;
+    // The Freelancer safehouse, or a mission started from it: part of that player's own campaign, so
+    // nobody is ever taken into it or out of it, and nothing restarts it.
+    bool freelancer = false;
 
     // The same scene with the same mission bricks, in any order. The bricks each game picks for its
     // own PC (see IsMachineBrick) are left out: two PCs often don't agree on them.
@@ -184,6 +196,7 @@ struct MsgAvatarState {
     uint32_t epoch = 0;
     uint32_t timeMs = 0; // sender clock
     Transform xf;
+    Sight sight; // the direction only while zoomed in
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);
@@ -286,6 +299,8 @@ struct ItemChange {
 struct MsgItem {
     uint32_t epoch = 0;
     ItemChange change;
+    uint32_t ageMs = 0; // how long ago it happened: 0 as it happens, more when told again after a lost connection
+    bool repair = false; // the two games differ on this (see MsgItemHashes): the host's word stands
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);
@@ -353,6 +368,52 @@ struct MsgNpcCheck {
     uint8_t parts = 1;
     uint16_t total = 0;  // NPCs in the whole check
     std::vector<NpcCheckEntry> npcs;
+
+    void Write(ByteWriter& w) const;
+    bool Read(ByteReader& r);
+};
+
+// How an NPC is. Told of the worse ones only, so a list with a part missing says nothing wrong.
+enum class NpcLife : uint8_t { Up = 0, Down = 1, Dead = 2 };
+constexpr size_t kMaxLivesPerMsg = 110;
+struct NpcLifeEntry {
+    uint64_t id = 0;
+    NpcLife life = NpcLife::Down;
+};
+// Everyone knocked out or dead in the sender's game, every couple of seconds (unreliable). The
+// receiver's copies that are better off for a while are put in the same state: whatever got lost
+// or was ignored by the engine is put right by this.
+// What the sender holds about items, doors and bodies, as one hash for each group of them (0: something
+// in it changed a moment ago). Groups that keep differing are told again, whole.
+inline constexpr size_t kItemHashGroups = 64;
+
+struct MsgItemHashes {
+    uint32_t epoch = 0;
+    std::array<uint32_t, kItemHashGroups> groups {};
+
+    void Write(ByteWriter& w) const;
+    bool Read(ByteReader& r);
+};
+
+// Host to client: what the host's Freelancer campaigns were last made from (see Freelancer.h).
+struct MsgFreelancer {
+    FreelancerInputs inputs;
+
+    void Write(ByteWriter& w) const;
+    bool Read(ByteReader& r);
+};
+
+// Both ways: where a player stands in their own Freelancer campaign (see Freelancer.h).
+struct MsgFreelancerPlan {
+    FreelancerPlan plan;
+
+    void Write(ByteWriter& w) const;
+    bool Read(ByteReader& r);
+};
+
+struct MsgNpcLives {
+    uint32_t epoch = 0;
+    std::vector<NpcLifeEntry> npcs;
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);

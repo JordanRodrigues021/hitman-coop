@@ -2,12 +2,19 @@
 // Copyright (C) 2026 Jordan Rodrigues. GPL-3.0 with additional terms, see LICENSE: keep this notice and
 // the author credit, and don't publish a changed copy as your own work or under the HITMAN Co-op name.
 
+#include <chrono>
+#include <thread>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <iterator>
 
 #include "FakeWorld.h"
 #include "SimNetwork.h"
 #include "TestFramework.h"
+#include "coop/Connection.h"
+#include "coop/Recorder.h"
 #include "coop/Session.h"
 
 using namespace coop;
@@ -816,6 +823,47 @@ TEST(Session_RestartReachesThePartnerInTheSameMission) {
 
     // A restart of some other mission does nothing here.
     d.host.OnLocalRestart("assembly:/_pro/scenes/missions/paris/_scene_paris.entity");
+    d.Step(0.5);
+    CHECK(d.clientWorld.restarts == 0);
+}
+
+// The same map isn't the same mission: a story mission's restart once reached a partner in another
+// mission there.
+TEST(Session_RestartLeavesAnotherMissionOnTheSameMapAlone) {
+    Duo d(37);
+    d.HostLoads(c_Paris, 2);
+    d.ClientLoads(c_ParisOther, 2, 0.f);
+    d.Start();
+    d.Step(2.0);
+    d.host.OnLocalRestart(c_Paris.scene);
+    d.Step(0.5);
+    CHECK(d.clientWorld.restarts == 0);
+}
+
+// Freelancer is the player's own campaign: leaving a mission or restarting it would lose it.
+TEST(Session_FreelancerIsNeverRedirectedOrRestarted) {
+    SceneDesc s_Freelancer = c_ParisOther;
+    s_Freelancer.freelancer = true;
+    SceneDesc s_Out;
+
+    {
+        Duo d(38);
+        d.HostLoads(c_Paris, 2);
+        d.Start();
+        d.Step(1.0);
+        CHECK(!d.client.RedirectFor(s_Freelancer, s_Out)); // ours stays ours
+        CHECK(d.client.RedirectFor(c_ParisOther, s_Out));
+    }
+
+    Duo d(39);
+    d.HostLoads(s_Freelancer, 2);
+    d.Start();
+    d.Step(1.0);
+    CHECK(!d.client.RedirectFor(c_Paris, s_Out)); // and nobody is dropped into the host's
+    CHECK(HasNote(d.clientWorld, "Freelancer"));
+    d.ClientLoads(s_Freelancer, 2, 0.f);
+    REQUIRE(d.StepUntilSynced(3.0)); // both there: played together
+    d.host.OnLocalRestart(s_Freelancer.scene);
     d.Step(0.5);
     CHECK(d.clientWorld.restarts == 0);
 }
@@ -1696,7 +1744,7 @@ TEST(Session_ChaosSoak) {
         CHECK_MSG(n == 1, "client killed %llx %d times", static_cast<unsigned long long>(id), n);
 }
 
-// Same flow over real Winsock UDP sockets on 127.0.0.1.
+// Same flow over real Winsock UDP sockets on 127.0.0.1, at real speed: they have threads of their own.
 TEST(Session_RealUdpLoopback) {
     std::string s_Error;
     auto s_HostSock = UdpSocket::Open(0, s_Error);
@@ -1718,19 +1766,24 @@ TEST(Session_RealUdpLoopback) {
     s_Host.Host(std::move(s_HostSock));
     s_Client.Join(std::move(s_ClientSock), s_HostEp, 0.0);
 
-    bool s_Synced = false;
-    for (double t = 0.0; t < 3.0 && !s_Synced; t += 1.0 / 60.0) {
+    const auto s_Began = std::chrono::steady_clock::now();
+    const auto s_Clock = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - s_Began).count(); };
+    const auto s_Tick = [&] {
+        const double t = s_Clock();
         s_Host.Tick(t, 1.f / 60.f);
         s_Client.Tick(t, 1.f / 60.f);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return t;
+    };
+
+    bool s_Synced = false;
+    while (!s_Synced && s_Tick() < 3.0)
         s_Synced = s_Host.Synced() && s_Client.Synced();
-    }
 
     CHECK(s_Synced);
 
     s_HostWorld.player.pos = { 12.f, 3.f, -4.f };
-    for (double t = 3.0; t < 4.0; t += 1.0 / 60.0) {
-        s_Host.Tick(t, 1.f / 60.f);
-        s_Client.Tick(t, 1.f / 60.f);
+    for (const double s_Until = s_Clock() + 1.0; s_Tick() < s_Until;) {
     }
 
     CHECK(s_ClientWorld.remoteShown && Distance(s_ClientWorld.remoteXf.pos, s_HostWorld.player.pos) < 0.01f);
@@ -1867,4 +1920,527 @@ TEST(Session_DeathIsToldOnlyByTheGameThatKilledIt) {
     d.clientWorld.npcs[0x1002].flags &= ~NpcFlag_Alive;
     d.Step(3.0);
     CHECK_MSG(!d.hostWorld.npcs[0x1002].Alive(), "the client's kill didn't reach the host");
+}
+
+// The engine ignores a call for an actor that isn't there yet or is busy: asked again until it shows.
+TEST(Session_IgnoredKillsAndKnockOutsAreAskedAgain) {
+    Duo d(60);
+    d.HostLoads(c_Miami, 6);
+    d.ClientLoads(c_Miami, 6, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(1.0);
+
+    d.clientWorld.ignoreLifeCalls = 2;
+    d.hostWorld.npcs[0x1001].flags &= ~NpcFlag_Alive;
+    d.Step(1.0);
+    CHECK(d.clientWorld.npcs[0x1001].Alive());
+    d.Step(8.0);
+    CHECK_MSG(!d.clientWorld.npcs[0x1001].Alive(), "the host's kill was given up on");
+
+    d.hostWorld.ignoreLifeCalls = 2;
+    d.clientWorld.npcs[0x1002].flags &= ~NpcFlag_Alive;
+    d.Step(10.0);
+    CHECK_MSG(!d.hostWorld.npcs[0x1002].Alive(), "the client's kill was given up on");
+
+    d.hostWorld.ignoreLifeCalls = 1;
+    d.clientWorld.npcs[0x1003].flags |= NpcFlag_Pacified;
+    d.Step(6.0);
+    CHECK_MSG(d.hostWorld.npcs[0x1003].flags & NpcFlag_Pacified, "the client's knock-out was given up on");
+}
+
+TEST(Session_WakeUpsReachThePartnerAndCanBeKnockedOutAgain) {
+    Duo d(61);
+    d.HostLoads(c_Miami, 4);
+    d.ClientLoads(c_Miami, 4, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+
+    d.hostWorld.npcs[0x1001].flags |= NpcFlag_Pacified;
+    d.Step(2.0);
+    REQUIRE(d.clientWorld.npcs[0x1001].flags & NpcFlag_Pacified);
+
+    // Found and woken up, in the partner's game this time.
+    d.clientWorld.npcs[0x1001].flags &= ~NpcFlag_Pacified;
+    d.Step(2.0);
+    CHECK_MSG(!(d.hostWorld.npcs[0x1001].flags & NpcFlag_Pacified), "still knocked out for the host");
+    d.Step(10.0);
+    CHECK_MSG(!(d.hostWorld.npcs[0x1001].flags & NpcFlag_Pacified) && !(d.clientWorld.npcs[0x1001].flags & NpcFlag_Pacified),
+        "an old list put a woken NPC down again");
+
+    d.hostWorld.npcs[0x1001].flags |= NpcFlag_Pacified;
+    d.Step(2.0);
+    CHECK_MSG(d.clientWorld.npcs[0x1001].flags & NpcFlag_Pacified, "the second knock-out wasn't told");
+}
+
+// Whatever went wrong before, the partner's list of who is down puts it right.
+TEST(Session_LifeStatesThatEndedUpDifferentArePutRight) {
+    Duo d(62);
+    d.HostLoads(c_Miami, 6);
+    d.ClientLoads(c_Miami, 6, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.hostWorld.npcs[0x1001].flags |= NpcFlag_Pacified;
+    d.hostWorld.npcs[0x1002].flags &= ~NpcFlag_Alive;
+    d.Step(3.0);
+    REQUIRE(!d.clientWorld.npcs[0x1002].Alive());
+
+    // The client's engine loses them (streamed out and in again): the kill comes back.
+    d.clientWorld.npcs[0x1002].flags |= NpcFlag_Alive;
+    d.Step(8.0);
+    CHECK_MSG(!d.clientWorld.npcs[0x1002].Alive(), "a dead NPC walks in one game");
+    CHECK(!d.hostWorld.npcs[0x1002].Alive());
+}
+
+TEST(Session_DeathNothingCausedIsAskedAboutAndUndone) {
+    Duo d(63);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000);
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0);
+    d.clientWorld.noKillEvent.insert(0x1001);
+    d.clientWorld.npcs[0x1001].flags &= ~NpcFlag_Alive;
+    d.Step(10.0);
+    CHECK_MSG(d.hostWorld.npcs[0x1001].Alive(), "the host's NPC died of it");
+    CHECK_MSG(d.clientWorld.npcs[0x1001].Alive(), "dead for the client only, for good");
+}
+
+TEST(Protocol_NpcLivesRejectsBadLists) {
+    MsgNpcLives s_Msg;
+    s_Msg.epoch = 3;
+    s_Msg.npcs = { { 1, NpcLife::Down }, { 2, NpcLife::Dead } };
+    ByteWriter w;
+    s_Msg.Write(w);
+    const std::vector<uint8_t> s_Bytes(w.Data().begin(), w.Data().end());
+    MsgNpcLives s_Back;
+    ByteReader r(s_Bytes.data(), s_Bytes.size());
+    REQUIRE(s_Back.Read(r) && s_Back.npcs.size() == 2 && s_Back.npcs[1].life == NpcLife::Dead);
+
+    for (size_t n = 0; n < s_Bytes.size(); ++n) {
+        ByteReader s_Cut(s_Bytes.data(), n);
+        CHECK(!MsgNpcLives().Read(s_Cut));
+    }
+
+    auto s_Bad = s_Bytes;
+    s_Bad.back() = 7; // no such state
+    ByteReader s_BadReader(s_Bad.data(), s_Bad.size());
+    CHECK(!MsgNpcLives().Read(s_BadReader));
+    s_Bad = s_Bytes;
+    s_Bad[4] = s_Bad[5] = 0xFF; // 65535 entries
+    ByteReader s_Long(s_Bad.data(), s_Bad.size());
+    CHECK(!MsgNpcLives().Read(s_Long));
+}
+
+// Each player moves something while the connection is down: the later change to a thing stands in
+// both games, and nothing is forgotten.
+TEST(Session_ItemChangesSurviveALostConnection) {
+    Duo d(64);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.hostWorld.itemChanges.push_back({ 0x501, ItemFlag_Taken, {} });
+    d.Step(1.0);
+    REQUIRE(d.clientWorld.peerItems.size() == 1);
+
+    d.net->config.cut = true;
+    d.Step(1.0);
+    ItemChange s_Dropped { 0x501, 0, {} };
+    s_Dropped.xf.pos = { 7.f, 8.f, 0.f };
+    d.hostWorld.itemChanges.push_back(s_Dropped);
+    ItemChange s_Old { 0x502, 0, {} }, s_New { 0x502, 0, {} };
+    s_Old.xf.pos = { 1.f, 0.f, 0.f };
+    s_New.xf.pos = { 2.f, 0.f, 0.f };
+    d.clientWorld.itemChanges.push_back(s_Old);
+    d.Step(3.0);
+    d.hostWorld.itemChanges.push_back(s_New);
+    d.Step(12.0);
+    d.net->config.cut = false;
+    d.clientWorld.peerItems.clear();
+    d.hostWorld.peerItems.clear();
+    d.client.Leave("", d.t);
+    d.client.Join(d.net->Open({ 0x0A000002, 50009 }), c_HostEp, d.t);
+    REQUIRE(d.StepUntilSynced(5.0));
+    d.Step(1.0);
+
+    Vec3 s_At501 {}, s_At502 {};
+
+    for (const auto& s_Item : d.clientWorld.peerItems)
+        (s_Item.id == 0x501 ? s_At501 : s_At502) = s_Item.xf.pos;
+
+    CHECK_MSG(Distance(s_At501, s_Dropped.xf.pos) < 0.1f, "what the host dropped while the link was down never reached the client");
+    CHECK_MSG(Distance(s_At502, s_New.xf.pos) < 0.1f, "the host's later change was lost");
+
+    for (const auto& s_Item : d.hostWorld.peerItems)
+        CHECK_MSG(s_Item.id != 0x502, "the client's older change replaced the host's later one");
+}
+
+// What a session sent and received is read back from its recording as it was; addresses aren't in it,
+// and a file cut off in the middle gives what is there.
+TEST(Recorder_WritesAndReadsBackASession) {
+    const std::string s_Path = "coop-test.hcrec";
+    auto s_Net = SimNetwork::Create(70);
+    s_Net->config = { 0.01, 0.01, 0.0, 0.0, false };
+    FakeWorld s_HostWorld("host"), s_ClientWorld("client");
+    Session s_Host(s_HostWorld, {}), s_Client(s_ClientWorld, {});
+    double t = 0.0;
+    s_Host.Host(std::make_unique<RecordingSocket>(s_Net->Open(c_HostEp), s_Path, "a\ntest", [&t] { return t; }));
+    s_Client.Join(s_Net->Open(c_ClientEp), c_HostEp, t);
+
+    while (t < 1.0) {
+        t += 0.02;
+        s_Net->SetTime(t);
+        s_Host.Tick(t, 0.02f);
+        s_Client.Tick(t, 0.02f);
+    }
+
+    s_Host.Leave("", t);
+    std::string s_About, s_Error;
+    std::vector<RecordedPacket> s_Packets;
+    s_Host.Host(s_Net->Open({ 0x0A000009, 1 })); // (lets go of the recording)
+    REQUIRE(LoadRecording(s_Path, s_About, s_Packets, s_Error));
+    CHECK(s_About == "a test");
+    REQUIRE(s_Packets.size() > 10);
+    Connection s_FromClient(Endpoint {});
+    bool s_Hello = false;
+
+    for (const auto& s_Packet : s_Packets)
+        if (!s_Packet.sent && s_FromClient.Receive(s_Packet.data.data(), s_Packet.data.size(), s_Packet.at))
+            for (Message m; s_FromClient.PopMessage(m);)
+                s_Hello |= m.type == MsgType::Hello;
+
+    CHECK_MSG(s_Hello, "the client's hello isn't in the recording");
+
+    std::string s_All;
+    {
+        std::ifstream s_File(s_Path, std::ios::binary);
+        s_All.assign(std::istreambuf_iterator<char>(s_File), {});
+    }
+    {
+        std::ofstream s_File(s_Path, std::ios::binary | std::ios::trunc);
+        s_File.write(s_All.data(), static_cast<std::streamsize>(s_All.size() - 5));
+    }
+    const size_t s_Count = s_Packets.size();
+    REQUIRE(LoadRecording(s_Path, s_About, s_Packets, s_Error));
+    CHECK(s_Packets.size() == s_Count - 1);
+    std::remove(s_Path.c_str());
+    CHECK(!LoadRecording(s_Path, s_About, s_Packets, s_Error));
+}
+
+// A partner whose packets name thousands of NPCs and items this level doesn't have.
+TEST(Session_InventedIdsDontPileUp) {
+    Duo d(71);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+
+    for (int i = 0; i < 12000; ++i) {
+        d.clientWorld.itemChanges.push_back({ 0x100000ull + i, ItemFlag_Taken, {} });
+
+        if (d.clientWorld.itemChanges.size() >= 400)
+            d.Step(0.5);
+    }
+
+    d.Step(2.0);
+    CHECK(d.host.Status().itemsTracked <= 8192);
+    CHECK(d.host.Synced());
+}
+
+TEST(Session_KillsMadeWhileCutOffCountAfterwards) {
+    Duo d(72);
+    d.HostLoads(c_Miami, 4);
+    d.ClientLoads(c_Miami, 4, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.net->config.cut = true;
+    d.Step(12.0);
+    d.clientWorld.npcs[0x1001].flags &= ~NpcFlag_Alive;
+    d.hostWorld.npcs[0x1002].flags &= ~NpcFlag_Alive;
+    d.Step(5.0);
+    d.net->config.cut = false;
+    d.client.Leave("", d.t);
+    d.client.Join(d.net->Open({ 0x0A000002, 50011 }), c_HostEp, d.t);
+    REQUIRE(d.StepUntilSynced(5.0));
+    d.Step(8.0);
+    CHECK_MSG(!d.hostWorld.npcs[0x1001].Alive(), "the client's kill never reached the host");
+    CHECK_MSG(!d.clientWorld.npcs[0x1001].Alive(), "the client's kill was undone");
+    CHECK_MSG(!d.clientWorld.npcs[0x1002].Alive(), "the host's kill never reached the client");
+}
+
+// Before it has heard anything, a side still has to write some acknowledgement in its packets. That
+// used to read as "your first packet arrived": with the host's Welcome in it and lost, it was never
+// sent again, and the client gave up with "No answer from the host" (about 1 join in 50 at 2% loss).
+TEST(Session_JoinsOverALossyLink) {
+    int s_Failed = 0;
+
+    for (uint32_t s_Seed = 0; s_Seed < 300; ++s_Seed) {
+        auto s_Net = SimNetwork::Create(9000 + s_Seed);
+        s_Net->config = { 0.04, 0.05, 0.10, 0.02, false };
+        FakeWorld s_HostWorld("host"), s_ClientWorld("client");
+        s_HostWorld.logLevel = s_ClientWorld.logLevel = LogLevel::Error;
+        Session s_Host(s_HostWorld, {}), s_Client(s_ClientWorld, {});
+        double t = 0.0;
+        s_Host.Host(s_Net->Open(c_HostEp));
+        s_Client.Join(s_Net->Open({ 0x0A000002, 50000 }), c_HostEp, t);
+
+        for (; t < 9.0 && s_Client.Status().state != SessionState::Connected; t += 1.0 / 60.0) {
+            s_Net->SetTime(t);
+            s_Host.Tick(t, 1.f / 60.f);
+            s_Client.Tick(t, 1.f / 60.f);
+        }
+
+        s_Failed += s_Client.Status().state == SessionState::Connected ? 0 : 1;
+    }
+
+    CHECK_MSG(s_Failed == 0, "a client never got in although the host answered");
+}
+
+// Both players change the same things at almost the same moment while the link drops packets: who was
+// later is then told wrongly now and again, and each game took the other's version, swapped for good.
+TEST(Session_SameItemChangedByBothEndsUpTheSame) {
+    int s_Apart = 0;
+
+    for (uint32_t s_Seed = 0; s_Seed < 25; ++s_Seed) {
+        Duo d(500 + s_Seed);
+        d.HostLoads(c_Miami, 2);
+        d.ClientLoads(c_Miami, 2, 0.f);
+        d.Start();
+        REQUIRE(d.StepUntilSynced(5.0));
+        d.net->config = { 0.04, 0.03, 0.25, 0.0, false };
+
+        // What lies where in each game: its own change, then whatever the partner's word made of it.
+        std::map<uint64_t, float> s_Is[2];
+        FakeWorld* const s_Worlds[2] = { &d.hostWorld, &d.clientWorld };
+        size_t s_Seen[2] = { d.hostWorld.peerItems.size(), d.clientWorld.peerItems.size() };
+        const auto s_Take = [&] {
+            for (int i = 0; i < 2; ++i)
+                for (; s_Seen[i] < s_Worlds[i]->peerItems.size(); ++s_Seen[i])
+                    s_Is[i][s_Worlds[i]->peerItems[s_Seen[i]].id] = s_Worlds[i]->peerItems[s_Seen[i]].xf.pos.x;
+        };
+        const auto s_Run = [&](double p_Seconds) {
+            for (double t = 0.0; t < p_Seconds; t += 1.0 / 30.0) {
+                d.Step(1.0 / 30.0);
+                s_Take();
+            }
+        };
+        const auto s_Change = [&](int p_Side, uint64_t p_Id, float p_At) {
+            ItemChange s_Item;
+            s_Item.id = p_Id;
+            s_Item.xf.pos = { p_At, 0.f, 0.f };
+            s_Worlds[p_Side]->itemChanges.push_back(s_Item);
+            s_Is[p_Side][p_Id] = p_At;
+        };
+
+        for (uint64_t s_Id = 1; s_Id <= 40; ++s_Id) {
+            s_Change(s_Id & 1, s_Id, 100.f + s_Id);
+            s_Run((s_Id % 5) / 30.0);
+            s_Change(1 - (s_Id & 1), s_Id, 200.f + s_Id);
+            s_Run(0.1);
+        }
+
+        s_Run(25.0);
+
+        for (const auto& [s_Id, s_At] : s_Is[0])
+            s_Apart += s_Is[1][s_Id] != s_At ? 1 : 0;
+    }
+
+    CHECK_MSG(s_Apart == 0, "%d of 1000 things lie elsewhere in the other game", s_Apart);
+}
+
+// The guest's Freelancer campaigns are made from the host's numbers: told as the guest joins, and again
+// whenever the host's game makes new ones.
+TEST(Session_GuestKnowsWhatTheHostsFreelancerWasMadeFrom) {
+    Duo d(77);
+    FreelancerInputs s_First;
+    s_First.value = { -1234567, 12, 3, 1, 2, 0, 1, 1, 3 };
+    d.Start();
+    d.host.SetFreelancer(s_First);
+    d.Step(1.0);
+    REQUIRE(d.client.HostFreelancer().has_value());
+    CHECK(*d.client.HostFreelancer() == s_First);
+
+    FreelancerInputs s_Second = s_First;
+    s_Second.value[0] = 99;
+    d.host.SetFreelancer(s_Second);
+    d.Step(1.0);
+    CHECK(*d.client.HostFreelancer() == s_Second);
+
+    // The guest's own never reach the host, and a range the wrong way round reaches nobody.
+    d.client.SetFreelancer(s_First);
+    s_Second.value[static_cast<size_t>(FreelancerInput::MinSafes)] = 5;
+    d.host.SetFreelancer(s_Second);
+    d.Step(1.0);
+    CHECK(!d.host.HostFreelancer().has_value());
+    CHECK(d.client.HostFreelancer()->value[static_cast<size_t>(FreelancerInput::MinSafes)] == 1);
+
+    // Another host's game mustn't be made from this one's.
+    d.client.Leave("bye", d.t);
+    CHECK(!d.client.HostFreelancer().has_value());
+}
+
+// Where each stands in their own campaign, told both ways, as it changes and to one who joins later.
+TEST(Session_FreelancerPlansReachBothPlayers) {
+    Duo d(78);
+    FreelancerPlan s_Host, s_Guest;
+    s_Host.site = s_Guest.site = FreelancerSite::Safehouse;
+    s_Host.campaign = "Big Pharma";
+    d.host.SetFreelancerPlan(s_Host); // before anybody is there
+    d.Start();
+    d.Step(1.0);
+    CHECK(d.client.PeerFreelancerPlan() == s_Host);
+    CHECK(HasNote(d.clientWorld, "safehouse"));
+
+    s_Guest.destination = "Paris";
+    d.client.SetFreelancerPlan(s_Guest);
+    d.Step(1.0);
+    CHECK(d.host.PeerFreelancerPlan() == s_Guest);
+    CHECK(HasNote(d.hostWorld, "getting ready to travel to Paris"));
+
+    s_Host.destination = "Paris";
+    d.host.SetFreelancerPlan(s_Host);
+    d.Step(1.0);
+    CHECK(HasNote(d.clientWorld, "You are both travelling to Paris"));
+
+    // Something that can't be is never sent, and the last one is forgotten with the session.
+    s_Host.targets.assign(3, "not an id");
+    d.host.SetFreelancerPlan(s_Host);
+    d.Step(1.0);
+    CHECK(d.client.PeerFreelancerPlan().targets.empty());
+    d.client.Leave("bye", d.t);
+    CHECK(d.client.PeerFreelancerPlan() == FreelancerPlan {});
+}
+
+// The safehouse's gear wall is a player's own for good: nothing the partner does reaches it, while the
+// partner themself is there. In a mission each player's loot is their own.
+TEST(Session_AFreelancersThingsStayTheirOwn) {
+    const auto s_Play = [](const char* p_Scene, bool p_OwnLoot, size_t p_Items, size_t p_Spawns) {
+        SceneDesc s_Scene { p_Scene, {}, "x" };
+        s_Scene.freelancer = true;
+        Duo d(81);
+        d.host.Config().freelancerOwnLoot = d.client.Config().freelancerOwnLoot = p_OwnLoot;
+        d.HostLoads(s_Scene, 0);
+        d.ClientLoads(s_Scene, 0, 0.f);
+        d.Start();
+        REQUIRE(d.StepUntilSynced(3.0));
+        d.hostWorld.itemChanges.push_back({ 0x42, ItemFlag_Taken, {} });
+        d.host.SendMissionEvent("Coop_ItemSpawn", "{}");
+        d.host.SendMissionEvent("Coop_Pin", "{}");
+        d.host.SendMissionEvent("Coop_Signal", "0");
+        d.Step(20.0); // long enough for the ledgers to be compared too
+        CHECK(d.clientWorld.peerItems.size() == p_Items);
+        const auto s_Told = [&](const std::string& p_Name) {
+            return static_cast<size_t>(std::count_if(d.clientWorld.peerEvents.begin(), d.clientWorld.peerEvents.end(),
+                [&](const std::string& e) { return e.rfind(p_Name, 0) == 0; }));
+        };
+        CHECK(s_Told("Coop_ItemSpawn") == p_Spawns);
+        CHECK(s_Told("Coop_Signal") == 1);
+        CHECK(s_Told("Coop_Pin") == (FreelancerSiteOf(p_Scene) == FreelancerSite::Safehouse ? 0u : 1u));
+        CHECK(d.client.Status().synced);
+    };
+    s_Play("assembly:/_pro/scenes/missions/snug/scene_vanilla.entity", true, 0, 0);
+    s_Play("assembly:/_pro/scenes/missions/snug/scene_vanilla.entity", false, 0, 0);
+    s_Play("assembly:/_pro/scenes/missions/paris/scene_peacock_mild_craps.entity", true, 0, 0);
+    s_Play("assembly:/_pro/scenes/missions/paris/scene_peacock_mild_craps.entity", false, 1, 1);
+}
+
+// The same place in a showdown and in an ordinary mission: two scenes, and both players are told why
+// they don't meet. In the same one they do.
+TEST(Session_AShowdownAndAMissionAtTheSamePlaceDontMeet) {
+    SceneDesc s_Mild { "assembly:/_pro/scenes/missions/paris/scene_peacock_mild_craps.entity", { "assembly:/_pro/scenes/missions/paris/mission_mild_craps.brick" }, "Mild_Craps" };
+    SceneDesc s_Hot { "assembly:/_pro/scenes/missions/paris/scene_peacock_hot_craps.entity", { "assembly:/_pro/scenes/missions/paris/mission_hot_craps.brick" }, "Hot_Craps" };
+    s_Mild.freelancer = s_Hot.freelancer = true;
+
+    {
+        Duo d(79);
+        d.HostLoads(s_Hot, 3);
+        d.ClientLoads(s_Mild, 3, 0.f);
+        d.Start();
+        d.Step(2.0);
+        CHECK(!d.host.Status().synced);
+        CHECK(HasNote(d.clientWorld, "on a showdown here"));
+        CHECK(HasNote(d.hostWorld, "on an ordinary mission here"));
+    }
+
+    Duo d(80);
+    d.HostLoads(s_Hot, 3);
+    d.ClientLoads(s_Hot, 3, 0.f);
+    d.Start();
+    CHECK(d.StepUntilSynced(3.0));
+    CHECK(!HasNote(d.clientWorld, "can't meet"));
+}
+
+TEST(Protocol_FreelancerRangesAreChecked) {
+    const auto s_Reads = [](FreelancerInput p_Which, int32_t p_Value) {
+        MsgFreelancer m, o;
+        m.inputs.value[static_cast<size_t>(p_Which)] = p_Value;
+        const auto s_Bytes = Encode(m);
+        ByteReader r(s_Bytes);
+        return o.Read(r);
+    };
+    CHECK(s_Reads(FreelancerInput::Seed, INT32_MIN));
+    CHECK(s_Reads(FreelancerInput::MaxSafes, 3));
+    CHECK(!s_Reads(FreelancerInput::MinSafes, 3)); // more than the most
+    CHECK(!s_Reads(FreelancerInput::MaxStashes, 101));
+    CHECK(!s_Reads(FreelancerInput::PlayerRank, -1));
+}
+
+// Sniper Assassin, or a rifle anywhere: the partner looks at NPCs hundreds of metres off through a
+// scope. Those come as near ones do, posed and at the full rate; what they don't look at stays cheap.
+TEST(Session_NpcsInThePartnersScopeComeAsNearOnes) {
+    const auto s_Run = [](bool p_Scoped, bool p_AtThem) {
+        Duo d(81);
+        d.HostLoads(c_Miami, 12);
+        d.ClientLoads(c_Miami, 12, 0.f);
+        const Vec3 s_Crowd = FakeWorld::Center(0x1005);
+        d.hostWorld.player.pos = s_Crowd;
+        d.clientWorld.player.pos = s_Crowd + Vec3 { 0.f, -400.f, 0.f };
+
+        if (p_Scoped)
+            d.clientWorld.sight = { { 0.f, p_AtThem ? 1.f : -1.f, 0.f }, 12.f };
+
+        Pose s_Pose;
+        s_Pose.rotations.assign(231, Quat {});
+        d.hostWorld.npcPoses[0x1005] = s_Pose;
+        d.Start();
+        CHECK(d.StepUntilSynced(2.0));
+        d.Step(3.0);
+        return d.clientWorld.shownNpcPoses.count(0x1005) != 0;
+    };
+    CHECK(s_Run(true, true));
+    CHECK(!s_Run(true, false));
+    CHECK(!s_Run(false, true));
+}
+
+TEST(Protocol_SightIsCheckedAndKept) {
+    MsgAvatarState m, o;
+    m.sight = { { 0.f, 0.6f, 0.8f }, 8.f };
+    auto s_Bytes = Encode(m);
+    {
+        ByteReader r(s_Bytes);
+        REQUIRE(o.Read(r));
+        CHECK(std::fabs(o.sight.forward.y - 0.6f) < 0.001f && std::fabs(o.sight.forward.z - 0.8f) < 0.001f && o.sight.zoom == 8.f);
+    }
+
+    // No direction at all with a zoom: refused, not divided by.
+    m.sight.forward = {};
+    s_Bytes = Encode(m);
+    {
+        ByteReader r(s_Bytes);
+        CHECK(!o.Read(r));
+    }
+
+    // The plain view costs one byte.
+    m.sight = {};
+    const size_t s_Plain = Encode(m).size();
+    CHECK(s_Bytes.size() == s_Plain + 6);
+
+    const Sight s_Scope { { 0.f, 1.f, 0.f }, 10.f };
+    CHECK(SeenDistance({}, s_Scope, { 0.f, 300.f, 0.f }) < 31.f);
+    CHECK(SeenDistance({}, s_Scope, { 0.f, -300.f, 0.f }) == 300.f);
+    CHECK(SeenDistance({}, s_Scope, { 200.f, 300.f, 0.f }) > 150.f);
+    CHECK(SeenDistance({}, Sight {}, { 0.f, 300.f, 0.f }) == 300.f);
 }

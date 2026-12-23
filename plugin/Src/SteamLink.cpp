@@ -34,7 +34,10 @@ namespace {
         int32_t size;
         uint32_t connection;
         Identity peer;
+        int64_t connectionUserData;
+        int64_t receivedAt; // microseconds, on Steam's own clock (GetLocalTimestamp)
     };
+    static_assert(offsetof(Message, receivedAt) == 160);
 
     // GameRichPresenceJoinRequested_t (k_iSteamFriendsCallbacks + 37): a friend's "Join Game", or an
     // invite we accepted while the game was running.
@@ -112,6 +115,7 @@ namespace {
         bool (*CloseSessionWithUser)(void*, const Identity*) = nullptr;
         void (*MessageRelease)(Message*) = nullptr;
         void (*InitRelayNetworkAccess)(void*) = nullptr;
+        int64_t (*GetLocalTimestamp)(void*) = nullptr; // not needed: without it, arrival times are the frame's
         void (*IdentitySetSteamID64)(Identity*, uint64_t) = nullptr;
         uint64_t (*IdentityGetSteamID64)(const Identity*) = nullptr;
     };
@@ -259,6 +263,17 @@ namespace {
             const int s_Size = static_cast<int>(std::min<size_t>(static_cast<size_t>(std::max(0, s_Message->size)), p_Capacity));
             std::memcpy(p_Buffer, s_Message->data, static_cast<size_t>(s_Size));
             p_From = coop::Endpoint::Steam(g_Api.IdentityGetSteamID64(&s_Message->peer));
+            // Steam's own thread took it in between two of our frames: when is what the playback needs
+            // (a slow frame isn't a slow connection). Anything unlikely counts as not known.
+            m_LastWaited = 0.0;
+
+            if (g_Api.GetLocalTimestamp && s_Message->receivedAt > 0) {
+                const double s_Waited = (g_Api.GetLocalTimestamp(g_Api.netUtils) - s_Message->receivedAt) / 1e6;
+
+                if (s_Waited > 0.0 && s_Waited < 5.0)
+                    m_LastWaited = s_Waited;
+            }
+
             g_Api.MessageRelease(s_Message);
             {
                 std::lock_guard s_Lock(g_Mutex);
@@ -267,7 +282,10 @@ namespace {
             return s_Size;
         }
 
+        double LastWaited() const override { return m_LastWaited; }
+
     private:
+        double m_LastWaited = 0.0;
         Message* m_Batch[32] = {};
         int m_Count = 0;
         int m_Next = 0;
@@ -382,6 +400,8 @@ bool Start() {
         g_Why = "this game's Steam library lacks something co-op through Steam needs";
         return false;
     }
+
+    Find(g_Api.GetLocalTimestamp, "SteamAPI_ISteamNetworkingUtils_GetLocalTimestamp");
 
     g_Api.friends = Accessor("SteamAPI_SteamFriends_v");
     g_Api.user = Accessor("SteamAPI_SteamUser_v");

@@ -3,6 +3,7 @@
 // the author credit, and don't publish a changed copy as your own work or under the HITMAN Co-op name.
 
 #include "TestFramework.h"
+#include "coop/Freelancer.h"
 #include "coop/GameEvents.h"
 
 using namespace coop;
@@ -108,4 +109,95 @@ TEST(GameEvents_TallyAndSilentAssassin) {
     CHECK(SilentAssassinBroken(a.State(), c.State()) == "a non-target was killed");
     c.Reset();
     CHECK(c.State() == MsgPlayerState {});
+}
+
+// ---- Freelancer -----------------------------------------------------------------------------------
+
+// The scenes as the game's own contracts name them.
+TEST(Freelancer_EachSceneIsWhatItIs) {
+    CHECK(FreelancerSiteOf("assembly:/_pro/scenes/missions/snug/scene_vanilla.entity") == FreelancerSite::Safehouse);
+    CHECK(FreelancerSiteOf("assembly:/_pro/scenes/missions/paris/scene_peacock_hot_craps.entity") == FreelancerSite::Showdown);
+    CHECK(FreelancerSiteOf("assembly:/_PRO/Scenes/Missions/CoastalTown/scene_costaltown_mild_bingo.entity") == FreelancerSite::Mission);
+    CHECK(FreelancerSiteOf("assembly:/_pro/scenes/missions/greedy/mission_raccoon/scene_raccoon_mild_blackjack.entity") == FreelancerSite::Mission);
+    CHECK(FreelancerSiteOf("assembly:/_pro/scenes/missions/paris/_scene_paris.entity") == FreelancerSite::None);
+    CHECK(FreelancerSiteOf("assembly:/_pro/scenes/missions/caged/mission_falcon/scene_falcon_sniper.entity") == FreelancerSite::None);
+    CHECK(FreelancerSiteOf("assembly:/_PRO/Scenes/Frontend/MainMenu.entity") == FreelancerSite::None);
+    CHECK(FreelancerSiteOf("") == FreelancerSite::None);
+}
+
+namespace {
+    const std::string c_Safehouse = "assembly:/_pro/scenes/missions/snug/scene_vanilla.entity";
+    const std::string c_Mild = "assembly:/_pro/scenes/missions/paris/scene_peacock_mild_craps.entity";
+    const std::string c_Hot = "assembly:/_pro/scenes/missions/paris/scene_peacock_hot_craps.entity";
+    const std::string c_IdA = "0A1B2C3D-0000-4000-8000-0123456789AB", c_IdALow = "0a1b2c3d-0000-4000-8000-0123456789ab";
+    const std::string c_IdB = "ffffffff-0000-4000-8000-0123456789ab";
+
+    std::string Event(const std::string& p_Name, const std::string& p_Key, const std::string& p_Value) {
+        return "{\"Name\":\"" + p_Name + "\",\"Value\":{\"" + p_Key + "\":\"" + p_Value + "\"}}";
+    }
+
+    bool Add(FreelancerBook& p_Book, const std::string& p_Name, const std::string& p_Key, const std::string& p_Value) {
+        return p_Book.Add(p_Name, Event(p_Name, p_Key, p_Value));
+    }
+}
+
+TEST(Freelancer_ThePlanFollowsTheGamesEvents) {
+    FreelancerBook b;
+    CHECK(!Add(b, "CampaignName", "Event_metricvalue", "Big Pharma")); // not in Freelancer at all
+    b.Enter(c_Safehouse);
+    CHECK(Add(b, "CampaignName", "Event_metricvalue", "Big Pharma"));
+    CHECK(!Add(b, "CampaignName", "Event_metricvalue", "Big Pharma")); // nothing new
+    CHECK(Add(b, "TravelDestination", "Event_metricvalue", "Paris"));
+    CHECK(b.Plan().campaign == "Big Pharma" && b.Plan().destination == "Paris");
+
+    // Through the menu and into the mission: still the same campaign.
+    b.Enter("assembly:/_PRO/Scenes/Frontend/MainMenu.entity");
+    b.Enter(c_Mild);
+    CHECK(b.Plan().campaign == "Big Pharma" && b.Plan().site == FreelancerSite::Mission);
+    CHECK(Add(b, "AddSyndicateTarget", "repoID", c_IdA));
+    CHECK(Add(b, "AddSyndicateTarget", "repoID", c_IdB));
+    CHECK(!Add(b, "AddSyndicateTarget", "repoID", c_IdA));
+    CHECK(!Add(b, "AddSyndicateTarget", "repoID", "not an id"));
+    REQUIRE(b.Plan().targets.size() == 2);
+    CHECK(Add(b, "Kill", "RepositoryId", c_IdA));
+    REQUIRE(b.Plan().targets.size() == 1);
+    CHECK(b.Plan().targets[0] == c_IdB);
+
+    // A story mission has nothing to do with it.
+    b.Enter("assembly:/_pro/scenes/missions/paris/_scene_paris.entity");
+    CHECK(b.Plan() == FreelancerPlan {});
+}
+
+// The partner mustn't be told who the leader is before the game itself says so.
+TEST(Freelancer_AShowdownsLeaderStaysHiddenUntilFound) {
+    FreelancerBook b;
+    b.Enter(c_Hot);
+    CHECK(!Add(b, "SetupTarget", "name_metricvalue", c_IdA));
+    CHECK(b.Plan().targets.empty());
+    CHECK(Add(b, "Setup_TargetName", "Event_targetname", "The Leader"));
+    CHECK(Add(b, "AddSuspectGlow", "Event_ContactID", c_IdA));
+    CHECK(Add(b, "AddSuspectGlow", "Event_ContactID", c_IdB));
+    CHECK(Add(b, "RemoveSuspectGlow", "Event_ContactID", c_IdB));
+    REQUIRE(b.Plan().suspects.size() == 1);
+    CHECK(b.Add("SetTrialTargetGlow", "{\"Name\":\"SetTrialTargetGlow\"}"));
+    REQUIRE(b.Plan().targets.size() == 1);
+    CHECK(b.Plan().targets[0] == c_IdALow);
+}
+
+// A key for the game's own text tables, or more people than there can be.
+TEST(Freelancer_ThePlanStaysReadableAndSmall) {
+    FreelancerBook b;
+    b.Enter(c_Safehouse);
+    CHECK(!Add(b, "CampaignName", "Event_metricvalue", "$loc UI_EVERGREEN_SYNDICATE"));
+    CHECK(!Add(b, "TravelDestination", "Event_metricvalue", "UI_SOMETHING"));
+    b.Enter(c_Mild);
+
+    for (int i = 0; i < 100; ++i) {
+        char s_Id[40];
+        std::snprintf(s_Id, sizeof(s_Id), "%08x-0000-4000-8000-0123456789ab", i);
+        Add(b, "AddSyndicateTarget", "repoID", s_Id);
+    }
+
+    CHECK(b.Plan().targets.size() == FreelancerPlan::kMaxPeople);
+    CHECK(b.Plan().Valid());
 }

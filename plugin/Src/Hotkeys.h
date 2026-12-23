@@ -41,6 +41,7 @@ namespace Hotkeys {
         SignalLook,
         ToggleHud,
         ToggleRadar,
+        ToggleDebug,
         HideOverlay,
         OpenWindow,
         Count,
@@ -59,6 +60,8 @@ namespace Hotkeys {
 
     // "CTRL+NUMPAD1", "MIDDLE", "F5"; "" for none.
     std::string Name(const Bind& p_Bind);
+    // The same for a player to read: "Ctrl + Num 1", "Middle mouse", "Num +".
+    std::string Shown(const Bind& p_Bind);
     // The other way round; false (and none) for "OFF", "" or a name it doesn't know.
     bool Parse(const std::string& p_Text, Bind& p_Out);
 

@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Jordan Rodrigues. GPL-3.0 with additional terms, see LICENSE: keep this notice and
 // the author credit, and don't publish a changed copy as your own work or under the HITMAN Co-op name.
 
+#include <thread>
+#include <chrono>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -9,8 +11,10 @@
 
 #include "SimNetwork.h"
 #include "TestFramework.h"
+#include "coop/RelaySocket.h"
 #include "coop/Connection.h"
 #include "coop/Interpolation.h"
+#include "coop/PinJudge.h"
 #include "coop/Protocol.h"
 
 using namespace coop;
@@ -464,6 +468,17 @@ TEST(Fuzz_AllDecoders) {
         FuzzDecoder<MsgPose>(s_Rng, Encode(s_Pose), c_Iterations);
     }
     FuzzDecoder<MsgOutfit>(s_Rng, Encode(MsgOutfit {}), c_Iterations);
+    {
+        MsgNpcLives s_Lives;
+        s_Lives.npcs = { { 1, NpcLife::Down }, { 2, NpcLife::Dead } };
+        FuzzDecoder<MsgNpcLives>(s_Rng, Encode(s_Lives), c_Iterations);
+        FuzzDecoder<MsgItemHashes>(s_Rng, Encode(MsgItemHashes { 3, {} }), c_Iterations);
+        FuzzDecoder<MsgFreelancer>(s_Rng, Encode(MsgFreelancer {}), c_Iterations);
+        MsgFreelancerPlan s_Plan;
+        s_Plan.plan = { FreelancerSite::Showdown, "Diana's end", "Paris", "A leader", { "0a1b2c3d-0000-4000-8000-0123456789ab" }, { "ffffffff-0000-4000-8000-0123456789ab" } };
+        FuzzDecoder<MsgFreelancerPlan>(s_Rng, Encode(s_Plan), c_Iterations);
+        FuzzDecoder<MsgItem>(s_Rng, Encode(MsgItem { 3, {}, 5, true }), c_Iterations);
+    }
     FuzzDecoder<MsgNpcSnapshot>(s_Rng, Encode(s_Snapshot), c_Iterations);
     FuzzDecoder<MsgNpcDied>(s_Rng, Encode(MsgNpcDied { 1, 2 }), c_Iterations);
     FuzzDecoder<MsgMissionEvent>(s_Rng, Encode(MsgMissionEvent { "Kill", "{}" }), c_Iterations);
@@ -830,6 +845,123 @@ TEST(Interpolation_SmoothUnderJitter) {
     CHECK_MSG(s_MaxJump < 0.12f, "max per-frame jump %.3f m", s_MaxJump);
 }
 
+// The socket's own thread takes what arrives while nobody asks (a long frame, a load), knows how long
+// it lay there, and sends what was queued before the socket closes.
+TEST(Socket_ReceivesWhileTheGameIsBusy) {
+    std::string s_Error;
+    auto s_Receiver = UdpSocket::Open(0, s_Error);
+    auto s_Sender = UdpSocket::Open(0, s_Error);
+    REQUIRE(s_Receiver && s_Sender);
+    const Endpoint s_To { 0x7F000001, s_Receiver->LocalPort() };
+    const uint16_t s_SenderPort = s_Sender->LocalPort();
+
+    for (int i = 0; i < 200; ++i) {
+        const uint8_t s_Byte = static_cast<uint8_t>(i);
+        CHECK(s_Sender->SendTo(s_To, &s_Byte, 1));
+    }
+
+    s_Sender.reset();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+    uint8_t s_Buffer[64];
+    Endpoint s_From;
+    int s_Count = 0;
+    double s_Least = 1e9, s_Most = 0.0;
+
+    while (s_Receiver->RecvFrom(s_From, s_Buffer, sizeof(s_Buffer)) == 1) {
+        CHECK(s_Buffer[0] == static_cast<uint8_t>(s_Count) && s_From.port == s_SenderPort);
+        s_Least = std::min(s_Least, s_Receiver->LastWaited());
+        s_Most = std::max(s_Most, s_Receiver->LastWaited());
+        ++s_Count;
+    }
+
+    CHECK_MSG(s_Count == 200, "%d of 200 arrived", s_Count);
+    CHECK_MSG(s_Least > 0.05 && s_Most < 5.0, "waited %.3f to %.3f s", s_Least, s_Most);
+}
+
+// The game stands still in a load for three times the server's timeout: the room must be kept (the
+// server goes on hearing from us) and the session must survive its first frame back.
+TEST(Relay_KeepsTheRoomThroughALongLoad) {
+    std::string s_Error;
+    auto s_Server = UdpSocket::Open(0, s_Error);
+    REQUIRE(s_Server);
+    auto s_Host = RelaySocket::Host({ 0x7F000001, s_Server->LocalPort() }, s_Error, { 0.05, 0.1, 0.4 });
+    REQUIRE(s_Host);
+
+    int s_Pings = 0;
+    double s_Silence = 0.0;
+    auto s_Heard = std::chrono::steady_clock::now();
+    const auto s_Serve = [&](double p_Seconds, bool p_GameRuns) {
+        const auto s_Until = std::chrono::steady_clock::now() + std::chrono::duration<double>(p_Seconds);
+
+        while (std::chrono::steady_clock::now() < s_Until) {
+            uint8_t s_In[256];
+            Endpoint s_From;
+
+            for (int s_Size; (s_Size = s_Server->RecvFrom(s_From, s_In, sizeof(s_In))) >= 5;) {
+                const auto s_Now = std::chrono::steady_clock::now();
+                s_Silence = std::max(s_Silence, std::chrono::duration<double>(s_Now - s_Heard).count());
+                s_Heard = s_Now;
+
+                if (s_In[4] == 1) { // HOST_REGISTER: protocol, nonce -> HOST_OK: nonce, code
+                    const uint8_t s_Ok[] = { 'H', 'C', 'R', '1', 2, s_In[6], s_In[7], s_In[8], s_In[9], 'A', 'B', 'C', 'D', 'E', 'F' };
+                    s_Server->SendTo(s_From, s_Ok, sizeof(s_Ok));
+                }
+                else if (s_In[4] == 7) { // PING -> PONG
+                    ++s_Pings;
+                    const uint8_t s_Pong[] = { 'H', 'C', 'R', '1', 8 };
+                    s_Server->SendTo(s_From, s_Pong, sizeof(s_Pong));
+                }
+            }
+
+            if (p_GameRuns)
+                s_Host->RecvFrom(s_From, s_In, sizeof(s_In));
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    };
+
+    s_Serve(0.3, true);
+    REQUIRE(s_Host->State()->phase == RelayState::Phase::Ready);
+    s_Pings = 0;
+    s_Silence = 0.0;
+    s_Serve(1.2, false);
+    CHECK_MSG(s_Pings >= 4 && s_Silence < 0.4, "%d keepalives, the longest silence %.2f s", s_Pings, s_Silence);
+    s_Serve(0.2, true);
+    CHECK_MSG(s_Host->State()->phase == RelayState::Phase::Ready, "%s", s_Host->State()->error.c_str());
+}
+
+// 200 ms without a packet: playback stops, then catches up. It must not jump, and must be back on time soon.
+TEST(Interpolation_CatchesUpAfterALossBurst) {
+    SnapshotBuffer s_Buffer(0.1);
+    const float s_Speed = 5.f;
+    float s_Last = 0.f, s_Biggest = 0.f;
+    bool s_Have = false;
+
+    for (int i = 0; i < 240; ++i) {
+        const double t = i / 60.0;
+
+        if (i % 2 == 0 && (t < 2.0 || t > 2.2))
+            s_Buffer.Push(t + 0.04, static_cast<uint32_t>(1000 + t * 1000.0), { { static_cast<float>(t) * s_Speed, 0.f, 0.f }, {} });
+
+        Transform s_Out;
+
+        if (!s_Buffer.Sample(t + 0.04, s_Out))
+            continue;
+
+        if (s_Have)
+            s_Biggest = std::max(s_Biggest, s_Out.pos.x - s_Last);
+
+        s_Last = s_Out.pos.x;
+        s_Have = true;
+
+        if (t > 2.8)
+            CHECK_MSG(std::abs(s_Out.pos.x - static_cast<float>(t - 0.1) * s_Speed) < 0.1f, "it never got back on time");
+    }
+
+    CHECK_MSG(s_Biggest < s_Speed / 60.f * 2.f, "it jumped after the gap");
+}
+
 TEST(Interpolation_CorrectionPolicy) {
     NpcCorrectionPolicy p;
     using A = NpcCorrectionPolicy::Action;
@@ -843,4 +975,66 @@ TEST(Interpolation_CorrectionPolicy) {
     b.pos = { 10, 0, 0 };
     const auto s_Half = p.Blend(a, b, 0.125f); // 4/s * 0.125 s = halfway
     CHECK(std::fabs(s_Half.pos.x - 5.f) < 1e-4f);
+}
+
+// A light switch flipped on and off at once was taken for the script's own, for the whole mission.
+TEST(PinJudge_ASwitchFlippedTwiceIsBothTimesAPlayers) {
+    using V = PinJudge::Verdict;
+    PinJudge j;
+    CHECK(j.Fired(1, 5000, true) == V::Tell);
+    CHECK(j.Fired(1, 5900, true) == V::Tell);  // off again within the second
+    CHECK(j.Fired(1, 6800, true) == V::Tell);
+    CHECK(j.Fired(1, 60000, true) == V::Tell);
+    CHECK(j.Fired(1, 60040, true) == V::Echo); // one press, signalled twice
+}
+
+TEST(PinJudge_AUseFromAfarIsKnownByItsRecord) {
+    PinJudge j;
+    CHECK(!j.ByHand(7, 5000));
+    j.UsedByHand(7, 5000);
+    CHECK(j.ByHand(7, 5000) && j.ByHand(7, 5016)); // its empty pin, right after
+    CHECK(!j.ByHand(8, 5000));                     // another interaction
+    CHECK(!j.ByHand(7, 5200));                     // later: the script's own again
+    j.Clear();
+    CHECK(!j.ByHand(7, 5000));
+}
+
+TEST(PinJudge_AMovingPromptIsNotAUse) {
+    CHECK(PinJudge::OnlyThePrompt(0x8B08B746u));  // PromptPositionIndex
+    CHECK(!PinJudge::OnlyThePrompt(0xB2FD713Eu)); // Activated
+    CHECK(!PinJudge::OnlyThePrompt(0xB3F3B675u)); // ActivatedVoid
+}
+
+TEST(PinJudge_WhatTheScriptRepeatsIsNeverTold) {
+    using V = PinJudge::Verdict;
+
+    for (const uint64_t s_Every : { 16ull, 100ull, 350ull }) {
+        PinJudge j;
+        uint64_t s_Told = 0, s_RepeatsAt = 0;
+
+        for (uint64_t t = 1000; t < 31000; t += s_Every) {
+            const V v = j.Fired(1, t, true);
+            s_Told += v == V::Tell && s_RepeatsAt == 0 ? 0 : v == V::Tell;
+
+            if (v == V::Repeats && s_RepeatsAt == 0)
+                s_RepeatsAt = t;
+        }
+
+        // Known before the first of it would have been told, and from then on.
+        CHECK_MSG(s_RepeatsAt != 0 && s_RepeatsAt - 1000 < PinJudge::c_Hold && s_Told == 0, "every %llu ms: known after %llu, told %llu",
+            static_cast<unsigned long long>(s_Every), static_cast<unsigned long long>(s_RepeatsAt - 1000), static_cast<unsigned long long>(s_Told));
+        // The script stopped; a player uses it later.
+        CHECK(j.Fired(1, 50000, true) == V::Tell);
+    }
+}
+
+TEST(PinJudge_ThePartnersPressIsNotToldBack) {
+    using V = PinJudge::Verdict;
+    PinJudge j;
+    j.Replayed(1, 5000);
+    CHECK(j.Fired(1, 5300, true) == V::Quiet);
+    CHECK(j.Fired(1, 7000, false) == V::Quiet); // nobody of ours there: the script's answer to it
+    CHECK(j.Fired(1, 9000, true) == V::Tell);
+    j.Replayed(2, 5000);
+    CHECK(j.Fired(2, 6500, true) == V::Tell);   // we stand at it and flip it back
 }

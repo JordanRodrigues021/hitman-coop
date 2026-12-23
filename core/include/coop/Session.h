@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -36,6 +37,8 @@ public:
     virtual SceneDesc CurrentScene() const = 0;
 
     virtual bool GetLocalAvatar(Transform& p_Out) const = 0;
+    // Where our player looks; false (or not told): the plain view.
+    virtual bool GetLocalSight(Sight&) const { return false; }
     virtual bool GetLocalOutfit(OutfitDesc& p_Out) const = 0;
 
     // Spawns the partner's stand-in on first call, then moves it.
@@ -99,6 +102,9 @@ public:
 
     // An NPC knocked out in the partner's game (by any means): knock ours out too.
     virtual void KnockOutNpc(uint64_t /*p_Id*/) {}
+    // It is up in the partner's game (woken there, or only read as dead here): up here too. Like the
+    // two above it may be asked again until the NPC reads that way.
+    virtual void WakeNpc(uint64_t /*p_Id*/) {}
     // The partner's chat line or quick message, and an NPC (id) or place (id 0) they marked
     // (p_Kind: MarkKind_*, MarkKind_Remove when they took it back).
     virtual void OnPeerChat(const std::string& /*p_Text*/, bool /*p_Quick*/) {}
@@ -107,7 +113,7 @@ public:
 
 struct SessionConfig {
     std::string playerName = "Agent";
-    std::string modVersion = "0.15.0";
+    std::string modVersion = "0.16.0";
     std::string gameVersion = "unknown";
 
     double connectTimeout = 10.0;
@@ -116,6 +122,8 @@ struct SessionConfig {
     double alertInterval = 0.2;
     double npcInterval = 1.0 / 15.0;
     double ownerCheckInterval = 0.5;
+    double itemHashInterval = 3.0;   // the ledgers of items, doors and bodies are compared this often
+    double itemHashQuiet = 2.5;      // not a group that changed this recently: the word of it may be on its way
     // Metres nearer the other player before an NPC changes hands, and the least time it then stays:
     // every change wakes an AI whose orders are as old as the hand-over (4 m and no wait had NPCs
     // between the players flip back and forth, sliding and walking through walls on resuming).
@@ -146,6 +154,15 @@ struct SessionConfig {
     double deathConfirm = 0.25;
     double deathConfirmDown = 1.0;
     double killEvidenceWait = 3.0;
+    // What the partner's game says of an NPC (dead, down, up again) is asked of ours until it shows:
+    // again after this long, twice as long each time, at most lifeRetryMax. An actor not there yet,
+    // or busy in an act, ignores the first call.
+    double lifeRetry = 2.0;
+    double lifeRetryMax = 10.0;
+    // Each game lists who is down or dead in it this often; ours better off than that for lifeOffTime
+    // (a kill on its way takes a moment) is put in the same state.
+    double lifeListInterval = 2.0;
+    double lifeOffTime = 3.0;
     double unfollowTime = 20.0;
     double unfollowTimeMax = 160.0;
     // An NPC at this alert level or above stays with the game that runs it (2: agitated, so
@@ -176,6 +193,9 @@ struct SessionConfig {
     double busyGraceMax = 180.0;
 
     // Different game builds can still play together; NPCs whose ids differ simply don't sync.
+    // Freelancer missions: what lies about is each player's own to take home, so the partner taking a
+    // thing leaves it in our game, and what they brought never appears in ours.
+    bool freelancerOwnLoot = true;
     bool allowGameVersionMismatch = true;
 
     NpcCorrectionPolicy npcPolicy;
@@ -226,6 +246,15 @@ struct SessionStatus {
     bool lostConnection = false; // failed by a timeout or overload (worth reconnecting), not refused or ended
     double playbackDelayMs = 0.0;
     double sendKbps = 0.0;
+    double receiveKbps = 0.0;
+    // What had to be put right, and what is still being: NPCs whose life state differed, changes by the
+    // partner to things we changed later.
+    uint64_t livesRepaired = 0;
+    uint64_t itemsRepaired = 0; // items, doors and bodies found to differ from the host's game and put right
+    size_t livesPending = 0;
+    size_t itemsTracked = 0;
+    std::string lastRepair;
+    double lastRepairAgo = -1.0;
     // What the partner's loading is at (LoadStage_*), and the scene, while peerBusy.
     uint8_t peerBusyStage = LoadStage_None;
     std::string peerBusyScene;
@@ -280,6 +309,15 @@ public:
     // Client only: the mission the host is in.
     bool GetHostScene(SceneDesc& p_Out) const;
 
+    // Freelancer: what our campaigns were last made from. Kept over a lost connection; the host's
+    // reach a client that joins later too.
+    void SetFreelancer(const FreelancerInputs& p_Inputs);
+    // Client only: the host's, none if it hasn't been told.
+    const std::optional<FreelancerInputs>& HostFreelancer() const { return m_HostFreelancer; }
+    // Where we stand in our campaign, told to the partner whenever it changes; and where they do.
+    void SetFreelancerPlan(const FreelancerPlan& p_Plan);
+    const FreelancerPlan& PeerFreelancerPlan() const { return m_PeerPlan; }
+
     // Client only: when the client starts p_Loading, should it load the host's mission instead?
     // Only within the same location: players can each own different locations (for example
     // one has the full game and the other only Part One), and nobody is sent somewhere they
@@ -308,6 +346,9 @@ private:
     void UpdateNpcsHost(double p_Now);
     void UpdateNpcsClient(float p_Dt);
     void UpdateItems();
+    void RecordItems();
+    void ResendItems();
+    void OnPeerItem(const MsgItem& p_Msg, double p_Now);
     // Shared NPCs: ownership (host), sending ours, playing the partner's.
     void UpdateSharedNpcs(double p_Now);
     void SetOwners(const std::vector<NpcOwnership>& p_Changes);
@@ -393,6 +434,8 @@ private:
     uint64_t m_LinkBytes = 0;
     double m_LinkBytesAt = 0.0;
     double m_SendKbps = 0.0;
+    double m_ReceiveKbps = 0.0;
+    uint64_t m_LinkBytesIn = 0;
     double m_CongestionToldAt = -1000.0;
 
     // Our player's state for the partner, and theirs.
@@ -465,6 +508,8 @@ private:
     SessionConfig m_Config;
 
     std::unique_ptr<IDatagramSocket> m_Socket;
+    double m_ArrivedAt = 0.0;  // when the datagram being handled reached this PC
+    double m_LastTickAt = 0.0;
     std::unique_ptr<Connection> m_Conn;
 
     SessionRole m_Role = SessionRole::None;
@@ -524,12 +569,69 @@ private:
     std::unordered_map<uint64_t, NpcState> m_HostNpcs;      // client: latest host state
     std::unordered_set<uint64_t> m_HostDead;                // client: deaths announced by the host
     std::unordered_map<uint64_t, bool> m_ClientNpcAlive;    // client: last seen local alive state
+    // The latest change to each item, door and moved body in this level, by either game. What a lost
+    // connection swallowed is told again from here, and of two changes to one thing the later stands
+    // in both games. Kept over a reconnect, gone with the level.
+    struct ItemRecord {
+        ItemChange change;
+        double at = 0.0;
+        bool ours = false;
+    };
+    static uint64_t ItemKey(const ItemChange& p_Change);
+    std::unordered_map<uint64_t, ItemRecord> m_Items;
+    // Every now and then the two ledgers are compared by hashes, a group at a time.
+    static size_t ItemGroup(uint64_t p_Key) { return static_cast<size_t>((p_Key * 0x9E3779B97F4A7C15ull) >> 58); }
+    std::array<uint32_t, kItemHashGroups> HashItems() const;
+    void SendItemHashes(double p_Now);
+    void OnItemHashes(const MsgItemHashes& p_Msg);
+    void SendFreelancer();
+    void SendFreelancerPlan();
+    void OnFreelancerPlan(FreelancerPlan p_Plan);
+    void TellFreelancerGap();
+    // Whether something from the partner may touch our world where we are now (see Session.cpp).
+    bool MayTouchOurs(MsgType p_Type) const;
+    bool MayTouchOurs(const std::string& p_Event) const;
+    FreelancerSite m_LocalSite = FreelancerSite::None;
+    SceneDesc m_TogetherIn; // the mission we were last both in
+    std::optional<FreelancerInputs> m_OwnFreelancer;
+    std::optional<FreelancerInputs> m_HostFreelancer;
+    FreelancerPlan m_OwnPlan, m_PeerPlan;
+    std::string m_ToldGap; // the two scenes last said not to meet
+    std::array<double, kItemHashGroups> m_ItemGroupTouched {};
+    std::array<uint8_t, kItemHashGroups> m_ItemGroupOff {}; // differed this many times in a row
+    double m_NextItemHash = 0.0;
+    // NPCs' life states, kept the same in both games (see UpdateLives).
+    struct WantedLife {
+        NpcLife life = NpcLife::Down;
+        double nextTry = 0.0;
+        int tries = 0;
+    };
+    static NpcLife LifeOf(const NpcState& p_Npc);
+    void WantLife(uint64_t p_Id, NpcLife p_Life, const char* p_Why);
+    bool WantsUp(uint64_t p_Id) const;
+    void UpdateLives(double p_Now);
+    void SendLives(double p_Now);
+    void OnNpcWoke(uint64_t p_Id);
+    void OnNpcDoubt(uint64_t p_Id);
+    void OnNpcLives(const MsgNpcLives& p_Msg, double p_Now);
+    std::unordered_map<uint64_t, WantedLife> m_WantLife;    // the partner's word, not shown here yet
+    std::unordered_set<uint64_t> m_DownSeen;                // knocked out here, really
+    std::unordered_map<uint64_t, double> m_UpSince;         // of those, up again: since when
+    std::unordered_map<uint64_t, double> m_WokeAt;          // when it last woke, in either game
+    std::unordered_set<uint64_t> m_DeadKnown;               // dead by both games' word
+    std::unordered_set<uint64_t> m_Doubted;                 // reads as dead here, asked the partner about
+    std::unordered_map<uint64_t, double> m_LifeOffSince;    // worse in the partner's list: since when
+    double m_NextLifeList = 0.0;
+    size_t m_LifeListAt = 0;
+    uint64_t m_LivesRepaired = 0;
+    uint64_t m_ItemsRepaired = 0;
+    std::string m_LastRepair;
+    double m_LastRepairAt = -1.0;
     std::unordered_map<uint64_t, double> m_DeadSince;      // NPCs reading as dead here, not told yet: since when
     // Whether this game may tell the partner an NPC died (see deathConfirm); false = not yet.
     // p_Decided is set when it is settled either way.
     bool MayTellDeath(uint64_t p_Id, bool p_FirstSight, double p_Now, uint8_t p_Ours, bool& p_Decided);
     std::unordered_set<uint64_t> m_KillRequested;           // client: kill requests already sent
-    std::unordered_set<uint64_t> m_KillApplied;             // client: host deaths already applied locally
 
     struct SentNpc {
         Transform xf;
@@ -566,6 +668,7 @@ private:
     std::unordered_map<uint64_t, double> m_UnfollowingUntil;
     std::unordered_map<uint64_t, int> m_UnfollowCount; // times each was let go (the next time doubles)
     Transform m_RemoteAvatarLast;
+    Sight m_RemoteSight;
     bool m_HaveRemoteAvatar = false;
     double m_NextOwnerCheck = 0.0;
     // Host: NPCs the client's game says are after the client's 47 (hunting, arresting, fighting),

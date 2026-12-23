@@ -34,8 +34,6 @@ enum : uint8_t { MsgHostRegister = 1, MsgHostOk, MsgJoin, MsgJoinOk, MsgData, Ms
 
 constexpr double c_HelloInterval = 0.5;
 constexpr double c_ConnectTimeout = 8.0; // below the session's 10 s, so this clearer error shows first
-constexpr double c_PingInterval = 2.0;
-constexpr double c_ServerTimeout = 12.0;
 
 double Clock() {
     using namespace std::chrono;
@@ -75,7 +73,7 @@ bool RelaySocket::NormalizeCode(const std::string& p_Input, std::string& p_Code)
     return p_Code.size() == c_CodeLength;
 }
 
-std::unique_ptr<RelaySocket> RelaySocket::Host(const Endpoint& p_Server, std::string& p_Error) {
+std::unique_ptr<RelaySocket> RelaySocket::Host(const Endpoint& p_Server, std::string& p_Error, const Timing& p_Timing) {
     auto s_Udp = UdpSocket::Open(0, p_Error);
 
     if (!s_Udp)
@@ -85,6 +83,7 @@ std::unique_ptr<RelaySocket> RelaySocket::Host(const Endpoint& p_Server, std::st
     s_Relay->m_Socket = std::move(s_Udp);
     s_Relay->m_Server = p_Server;
     s_Relay->m_IsHost = true;
+    s_Relay->m_Timing = p_Timing;
     s_Relay->m_Nonce = std::random_device {}();
     s_Relay->m_Started = s_Relay->m_LastHeard = Clock();
     s_Relay->SendHello();
@@ -165,10 +164,7 @@ void RelaySocket::Pump() {
             break;
 
         case RelayState::Phase::Ready:
-            if (s_Now - m_LastHeard > c_ServerTimeout) {
-                Fail("Lost the connection to the co-op server.");
-            }
-            else if (s_Now - m_LastPing >= c_PingInterval) {
+            if (s_Now - m_LastPing >= m_Timing.ping) {
                 m_LastPing = m_PingSent = s_Now;
                 SendControl(MsgPing, nullptr, 0, false);
             }
@@ -180,6 +176,21 @@ void RelaySocket::Pump() {
     }
 }
 
+// Once everything that came has been read: after a load the server's answers are still waiting, and
+// judged before them a freeze of 12 s ended the session.
+void RelaySocket::CheckServer() {
+    if (m_State->phase == RelayState::Phase::Ready && Clock() - m_LastHeard > m_Timing.serverTimeout)
+        Fail("Lost the connection to the co-op server.");
+}
+
+// The room is kept while the game stands still: the server drops whoever is silent for 20 s.
+void RelaySocket::KeepRegistered() {
+    uint8_t s_Ping[5];
+    std::memcpy(s_Ping, c_Magic, 4);
+    s_Ping[4] = MsgPing;
+    m_Socket->KeepAlive(m_Server, s_Ping, sizeof(s_Ping), m_Timing.keepAlive);
+}
+
 void RelaySocket::HandleControl(uint8_t p_Type, const uint8_t* p_Body, size_t p_Size) {
     switch (p_Type) {
         case MsgHostOk:
@@ -187,13 +198,16 @@ void RelaySocket::HandleControl(uint8_t p_Type, const uint8_t* p_Body, size_t p_
                 GetU32(p_Body) == m_Nonce) {
                 m_State->code.assign(reinterpret_cast<const char*>(p_Body + 4), c_CodeLength);
                 m_State->phase = RelayState::Phase::Ready;
+                KeepRegistered();
             }
 
             break;
 
         case MsgJoinOk:
-            if (!m_IsHost && m_State->phase == RelayState::Phase::Connecting)
+            if (!m_IsHost && m_State->phase == RelayState::Phase::Connecting) {
                 m_State->phase = RelayState::Phase::Ready;
+                KeepRegistered();
+            }
 
             break;
 
@@ -212,7 +226,7 @@ void RelaySocket::HandleControl(uint8_t p_Type, const uint8_t* p_Body, size_t p_
 
         case MsgPong:
             if (m_PingSent >= 0.0) {
-                const double s_Sample = (Clock() - m_PingSent) * 1000.0;
+                const double s_Sample = std::max(0.0, m_LastHeard - m_PingSent) * 1000.0;
                 m_State->rttMs = m_State->rttMs <= 0.0 ? s_Sample : m_State->rttMs * 0.8 + s_Sample * 0.2;
                 m_PingSent = -1.0;
             }
@@ -243,14 +257,16 @@ int RelaySocket::RecvFrom(Endpoint& p_From, uint8_t* p_Buffer, size_t p_Capacity
         Endpoint s_From;
         const int s_Size = m_Socket->RecvFrom(s_From, m_Packet, sizeof(m_Packet));
 
-        if (s_Size < 0)
+        if (s_Size < 0) {
+            CheckServer();
             return -1;
+        }
 
         // Only the server talks to us, and only in our format.
         if (s_From != m_Server || s_Size < 5 || std::memcmp(m_Packet, c_Magic, 4) != 0)
             continue;
 
-        m_LastHeard = Clock();
+        m_LastHeard = Clock() - m_Socket->LastWaited(); // when it came
         const uint8_t s_Type = m_Packet[4];
 
         if (s_Type != MsgData) {

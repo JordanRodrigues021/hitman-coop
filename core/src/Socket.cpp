@@ -5,7 +5,12 @@
 #include "coop/Socket.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <deque>
+#include <mutex>
+#include <thread>
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -38,7 +43,147 @@ static bool EnsureWinsock() {
     return s_Ok;
 }
 
+struct UdpSocket::Worker {
+    using Clock = std::chrono::steady_clock;
+
+    struct Datagram {
+        Endpoint peer;
+        std::vector<uint8_t> data;
+        Clock::time_point at;
+    };
+
+    // Far more than a session ever has waiting; past it, datagrams are dropped as the network would.
+    static constexpr size_t c_MostWaiting = 4096;
+    static constexpr size_t c_LargestDatagram = 2048;
+
+    explicit Worker(SOCKET p_Socket) : socket(p_Socket) {
+        wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        readable = WSACreateEvent();
+    }
+
+    ~Worker() {
+        if (thread.joinable()) {
+            {
+                std::lock_guard s_Lock(mutex);
+                stop = true;
+            }
+
+            SetEvent(wake);
+            thread.join();
+        }
+
+        if (readable != WSA_INVALID_EVENT)
+            WSACloseEvent(readable);
+
+        if (wake)
+            CloseHandle(wake);
+    }
+
+    bool Start() {
+        if (!wake || readable == WSA_INVALID_EVENT || WSAEventSelect(socket, readable, FD_READ) != 0)
+            return false;
+
+        thread = std::thread([this] { Run(); });
+        SetThreadPriority(thread.native_handle(), THREAD_PRIORITY_ABOVE_NORMAL); // (a loading game keeps every core busy)
+        return true;
+    }
+
+    void Run() {
+        const HANDLE s_Events[] = { wake, readable };
+        std::deque<Datagram> s_Sending;
+
+        for (;;) {
+            // (The timeout only guards against a missed event.)
+            WaitForMultipleObjects(2, s_Events, FALSE, waitMs);
+            WSAResetEvent(readable);
+
+            bool s_Stop;
+            {
+                std::lock_guard s_Lock(mutex);
+                s_Sending.swap(outgoing);
+                s_Stop = stop;
+
+                if (!s_Sending.empty())
+                    lastSent = Clock::now();
+                else if (!s_Stop && keepEvery > 0.0 && std::chrono::duration<double>(Clock::now() - lastSent).count() >= keepEvery) {
+                    lastSent = Clock::now();
+                    s_Sending.push_back(keepAlive);
+                }
+            }
+
+            for (const auto& s_Out : s_Sending)
+                Send(s_Out);
+
+            s_Sending.clear();
+
+            if (s_Stop) // what was queued before (that we are leaving) has gone out
+                return;
+
+            Receive();
+        }
+    }
+
+    void Send(const Datagram& p_Out) const {
+        sockaddr_in s_Addr {};
+        s_Addr.sin_family = AF_INET;
+        s_Addr.sin_addr.s_addr = htonl(p_Out.peer.ip);
+        s_Addr.sin_port = htons(p_Out.peer.port);
+        sendto(socket, reinterpret_cast<const char*>(p_Out.data.data()), static_cast<int>(p_Out.data.size()), 0,
+            reinterpret_cast<sockaddr*>(&s_Addr), sizeof(s_Addr));
+    }
+
+    void Receive() {
+        uint8_t s_Buffer[c_LargestDatagram];
+
+        // (A bounded burst, so a flood can't keep what we want to send waiting.)
+        for (int i = 0; i < 256; ++i) {
+            sockaddr_in s_Addr {};
+            int s_AddrLen = sizeof(s_Addr);
+            const int s_Received = recvfrom(socket, reinterpret_cast<char*>(s_Buffer), sizeof(s_Buffer), 0,
+                reinterpret_cast<sockaddr*>(&s_Addr), &s_AddrLen);
+
+            if (s_Received < 0) {
+                // WSAEMSGSIZE means an oversized datagram; drop it and keep reading.
+                if (WSAGetLastError() == WSAEMSGSIZE)
+                    continue;
+
+                return;
+            }
+
+            Datagram s_In;
+            s_In.peer.ip = ntohl(s_Addr.sin_addr.s_addr);
+            s_In.peer.port = ntohs(s_Addr.sin_port);
+            s_In.data.assign(s_Buffer, s_Buffer + s_Received);
+            s_In.at = Clock::now();
+
+            std::lock_guard s_Lock(mutex);
+
+            if (incoming.size() < c_MostWaiting)
+                incoming.push_back(std::move(s_In));
+        }
+
+        SetEvent(wake); // more may be waiting
+    }
+
+    SOCKET socket;
+    HANDLE wake = nullptr;
+    WSAEVENT readable = WSA_INVALID_EVENT;
+    std::thread thread;
+    std::mutex mutex; // the rest below
+    std::deque<Datagram> incoming;
+    std::deque<Datagram> outgoing;
+    Datagram keepAlive;
+    double keepEvery = 0.0; // 0: none
+    Clock::time_point lastSent {};
+    bool stop = false;
+    std::atomic<DWORD> waitMs = 250;
+};
+
+UdpSocket::UdpSocket() = default;
+
 UdpSocket::~UdpSocket() {
+    m_Worker.reset(); // before its socket closes
+
     if (m_Socket != static_cast<uintptr_t>(INVALID_SOCKET))
         closesocket(static_cast<SOCKET>(m_Socket));
 }
@@ -88,41 +233,58 @@ std::unique_ptr<UdpSocket> UdpSocket::Open(uint16_t p_Port, std::string& p_Error
     int s_Len = sizeof(s_Addr);
     getsockname(s_Socket, reinterpret_cast<sockaddr*>(&s_Addr), &s_Len);
     s_Result->m_Port = ntohs(s_Addr.sin_port);
+    s_Result->m_Worker = std::make_unique<Worker>(s_Socket);
+
+    if (!s_Result->m_Worker->Start()) {
+        p_Error = "Could not start receiving (error " + std::to_string(WSAGetLastError()) + ").";
+        return nullptr;
+    }
 
     return s_Result;
 }
 
+void UdpSocket::KeepAlive(const Endpoint& p_To, const uint8_t* p_Data, size_t p_Size, double p_Every) {
+    std::lock_guard s_Lock(m_Worker->mutex);
+    m_Worker->keepAlive = { p_To, { p_Data, p_Data + p_Size }, {} };
+    m_Worker->keepEvery = p_Every;
+    m_Worker->waitMs = static_cast<DWORD>(std::clamp(p_Every * 500.0, 10.0, 250.0));
+}
+
 bool UdpSocket::SendTo(const Endpoint& p_To, const uint8_t* p_Data, size_t p_Size) {
-    sockaddr_in s_Addr {};
-    s_Addr.sin_family = AF_INET;
-    s_Addr.sin_addr.s_addr = htonl(p_To.ip);
-    s_Addr.sin_port = htons(p_To.port);
+    {
+        std::lock_guard s_Lock(m_Worker->mutex);
 
-    const int s_Sent = sendto(static_cast<SOCKET>(m_Socket), reinterpret_cast<const char*>(p_Data),
-        static_cast<int>(p_Size), 0, reinterpret_cast<sockaddr*>(&s_Addr), sizeof(s_Addr));
+        if (m_Worker->outgoing.size() >= Worker::c_MostWaiting)
+            return false;
 
-    return s_Sent == static_cast<int>(p_Size);
+        m_Worker->outgoing.push_back({ p_To, { p_Data, p_Data + p_Size }, {} });
+    }
+
+    SetEvent(m_Worker->wake);
+    return true;
 }
 
 int UdpSocket::RecvFrom(Endpoint& p_From, uint8_t* p_Buffer, size_t p_Capacity) {
     for (;;) {
-        sockaddr_in s_Addr {};
-        int s_AddrLen = sizeof(s_Addr);
+        Worker::Datagram s_In;
+        {
+            std::lock_guard s_Lock(m_Worker->mutex);
 
-        const int s_Received = recvfrom(static_cast<SOCKET>(m_Socket), reinterpret_cast<char*>(p_Buffer),
-            static_cast<int>(p_Capacity), 0, reinterpret_cast<sockaddr*>(&s_Addr), &s_AddrLen);
+            if (m_Worker->incoming.empty())
+                return -1;
 
-        if (s_Received < 0) {
-            // WSAEMSGSIZE means an oversized datagram; drop it and keep reading.
-            if (WSAGetLastError() == WSAEMSGSIZE)
-                continue;
-
-            return -1;
+            s_In = std::move(m_Worker->incoming.front());
+            m_Worker->incoming.pop_front();
         }
 
-        p_From.ip = ntohl(s_Addr.sin_addr.s_addr);
-        p_From.port = ntohs(s_Addr.sin_port);
-        return s_Received;
+        if (s_In.data.size() > p_Capacity)
+            continue; // oversized: dropped
+
+        std::copy(s_In.data.begin(), s_In.data.end(), p_Buffer);
+        p_From.ip = s_In.peer.ip;
+        p_From.port = s_In.peer.port;
+        m_LastWaited = std::chrono::duration<double>(Worker::Clock::now() - s_In.at).count();
+        return static_cast<int>(s_In.data.size());
     }
 }
 

@@ -1,3 +1,63 @@
+HITMAN Co-op 0.16.0 (beta)
+
+A beta, for testers. For the newest game version only, 3.300.1: older ones are no longer supported.
+Both players need this beta: it doesn't connect to 0.15.0. Tested in the game with an automated
+partner, not yet by two people. The Freelancer parts haven't been played in a real campaign: use
+them only where losing Freelancer progress wouldn't matter.
+
+The game's 3.300.1 update
+- Items your partner picks up disappear from your game again. IOI's update moved the function the mod uses for that, and it silently stopped working.
+- Marking a spot for your partner puts the mark where you look again: on the wall, the window, the car. It always ended up on the floor.
+- When the mod can't find a part of the game it needs, the log now names it.
+
+A new look
+- The CO-OP menu fills the screen and is laid out afresh, the same at every resolution from 720p to 4K and ultrawide. Nothing spills over or gets cut off any more.
+- The Silent Assassin line is only shown where the game has that rating: not in Sniper Assassin or Freelancer.
+- The overlay, notifications, radar, countdown and end-of-mission summary match it.
+
+Following your host
+- Starting a mission at your host's location now really takes you to the mission they are in. The game was asked for it under the wrong name, so you always stayed in the one you had picked.
+- The game no longer closes by itself, without a crash report, when you play one map together, go to the menu and start another one.
+
+Smoother
+- No more hitches of up to a third of a second early in a mission and now and then after that. The mod looked through the whole level, two million things in Paris, in a single frame; it now does a little in each.
+
+Freelancer
+- You see each other's syndicate, destination, targets and suspects in the CO-OP window, and are told when you have picked different places.
+- Your partner's targets are marked for you, over their heads and on the radar. Taking one out counts for your partner. (Settings > Freelancer)
+- Everyone gets their own loot: what your partner picks up stays in your game too. Your safehouse and its gear wall are never touched by your partner's game.
+- A partner's restart never restarts your Freelancer mission: that could have cost you the campaign.
+- A partner's restart only reaches you if you were in that mission together.
+
+Your partner's 47
+- When you stand on the same spot, as at the start of every mission, your partner's 47 is shown beside yours instead of inside it.
+
+Bodies
+- A body your partner drags, drops or carries off now goes exactly where theirs is. It used to be pushed there and got caught on railings, steps and door frames.
+
+The two games stay the same
+- Kills and knock-outs are repeated until they show in your partner's game too, and anything that still differs is put right by itself.
+- An NPC who is woken up gets up for both of you, and can be knocked out again.
+- When you both change the same item or door at once, it ends up the same in both games.
+- Switches and other things you use stay the same in both games when they are flipped twice quickly, or by both of you one after the other.
+- Switches, machines and other things your partner uses now do everything in your game that they do in theirs; before, part of it could be missing. Things used from a distance count too.
+- Walking up to a switch no longer counts as using it for your partner.
+- What you do while the connection is down (kills, items, doors, bodies) reaches your partner once you are back together.
+
+Sniper rifles and Sniper Assassin
+- A map can be played together from start to end: the same guards and targets for both, and a kill by either of you counts in both games.
+- Your partner's 47 is never in front of your scope.
+- NPCs you watch through a scope move and animate as smoothly as if you stood beside them, however far away they are.
+
+Connection
+- Joining no longer fails with "No answer from the host" when the first reply gets lost on the way.
+- A long loading screen no longer ends a session joined with a code.
+- Characters no longer jump after a bad moment on the connection; they catch up smoothly.
+- The game no longer freezes for a second or two when your partner appears.
+
+For bug reports
+- Settings: "Show sync details on screen", and "Record co-op sessions" (off unless you turn it on; the recording stays on your PC).
+
 HITMAN Co-op 0.15.0
 
 Made for the game's 3.300 update (it runs on 3.290 too; 3.280 still has its own build). Both players

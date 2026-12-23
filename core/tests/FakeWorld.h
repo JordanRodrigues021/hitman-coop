@@ -13,7 +13,7 @@
 #include "coop/Session.h"
 
 // Stands in for HITMAN: a player, an optional partner stand-in, and NPCs walking circles.
-class FakeWorld final : public coop::IGameWorld {
+class FakeWorld : public coop::IGameWorld {
 public:
     explicit FakeWorld(std::string p_Name) : name(std::move(p_Name)) {}
 
@@ -34,6 +34,12 @@ public:
             return false;
 
         p_Out = player;
+        return true;
+    }
+
+    coop::Sight sight;
+    bool GetLocalSight(coop::Sight& p_Out) const override {
+        p_Out = sight;
         return true;
     }
 
@@ -145,6 +151,9 @@ public:
     void KillNpc(uint64_t p_Id) override {
         ++killCalls[p_Id];
 
+        if (IgnoresCall())
+            return;
+
         if (auto s_It = npcs.find(p_Id); s_It != npcs.end())
             s_It->second.flags &= ~coop::NpcFlag_Alive;
     }
@@ -175,8 +184,23 @@ public:
     bool IsLocallyPaused() const override { return paused; }
     void SetPartnerPaused(bool p_Paused) override { heldPaused = p_Paused; }
     void RestartMission() override { ++restarts; }
+    void WakeNpc(uint64_t p_Id) override {
+        if (IgnoresCall())
+            return;
+
+        if (auto s_It = npcs.find(p_Id); s_It != npcs.end())
+            s_It->second.flags = static_cast<uint8_t>((s_It->second.flags | coop::NpcFlag_Alive) & ~coop::NpcFlag_Pacified);
+    }
+
+    // The next few calls to kill, knock out or wake do nothing, as the engine's for an actor that is busy.
+    int ignoreLifeCalls = 0;
+    bool IgnoresCall() { return ignoreLifeCalls > 0 && ignoreLifeCalls-- > 0; }
+
     void KnockOutNpc(uint64_t p_Id) override {
         ++knockOuts[p_Id];
+
+        if (IgnoresCall())
+            return;
 
         if (auto s_It = npcs.find(p_Id); s_It != npcs.end())
             s_It->second.flags |= coop::NpcFlag_Pacified;

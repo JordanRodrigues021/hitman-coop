@@ -28,6 +28,8 @@ public:
     enum class Load { Pending, Ready, Failed };
     // Asks the game for the helper classes; call every frame until it isn't Pending.
     Load Request(const TraceFn& p_Trace);
+    // Before another scene loads (see SdkWorld::ReleaseTemplates); asked for again with Request.
+    void ReleaseTemplates();
     // Builds the helper entities for this actor. False if the game refused any of them; the
     // caller then keeps teleporting the stand-in.
     bool Attach(ZEntityRef p_Actor, const coop::Transform& p_At, const TraceFn& p_Trace);
@@ -88,7 +90,7 @@ private:
     bool m_WasMoving = false;
 
     // Held for the whole game so each class factory is only loaded once (never reassigned).
-    TResourcePtr<ZTemplateEntityFactory> m_SpatialFactory;
+    TResourcePtr<ZTemplateEntityFactory> m_SpatialFactory; // let go of with the scene
     TResourcePtr<ZTemplateEntityFactory> m_PatrolFactory;
     TResourcePtr<ZTemplateEntityFactory> m_PromoterFactory;
     TResourcePtr<ZTemplateEntityFactory> m_LookAtFactory;

@@ -8,6 +8,6 @@
 #pragma once
 
 #define COOP_VERSION_MAJOR 0
-#define COOP_VERSION_MINOR 15
+#define COOP_VERSION_MINOR 16
 #define COOP_VERSION_PATCH 0
-#define COOP_VERSION_TEXT "0.15.0"
+#define COOP_VERSION_TEXT "0.16.0"

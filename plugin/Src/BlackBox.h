@@ -36,7 +36,16 @@ struct Scope {
 
 private:
     const char* m_Previous;
+    int64_t m_Began;
+    int64_t m_Inner; // what the scopes around this one had seen their inner ones take
 };
+
+// The scope that took longest in one go since the last call, without the scopes inside it (0 ms: none).
+struct Slowest {
+    const char* section = "";
+    double ms = 0.0;
+};
+Slowest TakeSlowest();
 
 // A fault in here is expected to be caught by the mod (see CrashTrace): the report says so.
 struct Guarded {

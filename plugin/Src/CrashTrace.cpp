@@ -123,6 +123,10 @@ const char* Name(DWORD p_Code) {
         case EXCEPTION_STACK_OVERFLOW: return "stack overflow";
         case EXCEPTION_ARRAY_BOUNDS_EXCEEDED: return "array bounds exceeded";
         case 0xC0000374: return "heap corruption";
+        // The engine stopping itself: something it was sure of wasn't so. No unhandled-exception filter
+        // sees these (the game sets its own after ours), and the game was just gone, without a report.
+        case EXCEPTION_BREAKPOINT: return "the engine stopped itself (breakpoint)";
+        case 0xC0000420: return "assertion failure";
         case 0xE06D7363: return "unhandled C++ exception";
         default: return nullptr;
     }

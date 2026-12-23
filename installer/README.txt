@@ -1,5 +1,5 @@
 =====================================================
-   HITMAN CO-OP 0.15.0
+   HITMAN CO-OP 0.16.0
    * created by Jordan Rodrigues *
 =====================================================
 
@@ -8,8 +8,8 @@ No IOI, Peacock, Steam or Epic servers are used: it works with the game online o
 
 INSTALL (both players, the same version)
   1. Close the game.
-  2. Run HitmanCoop-Setup-0.15.0.exe and click Install.
-     Prefer a zip? Extract all of HitmanCoop-0.15.0.zip and run
+  2. Run HitmanCoop-Setup-0.16.0.exe and click Install.
+     Prefer a zip? Extract all of HitmanCoop-0.16.0.zip and run
      HitmanCoop-Setup.exe from the extracted folder.
   3. Choose how you'll connect: a join code (nothing to set up) or Tailscale (a
      private network between your two PCs; the setup installs it, signs you in in
@@ -30,10 +30,9 @@ IF WINDOWS OR YOUR BROWSER WARNS ABOUT THE DOWNLOAD
     then run the setup again. The setup tells you which file was taken.
   - Check the download: its SHA-256 is on the release page (SHA256SUMS).
   The source code is on GitHub for anyone to read and build.
-  It installs the build for your game version: the current game (3.290.x), or
-  3.280.x for players who can't update. Both players need the same game version.
+  It is for the newest version of the game (3.300.1): both players need that one.
 
-  On Linux / Steam Deck (Proton), extract HitmanCoop-0.15.0-linux.tar.gz (or the
+  On Linux / Steam Deck (Proton), extract HitmanCoop-0.16.0-linux.tar.gz (or the
   zip), open a terminal in that folder and run:
       bash installer.sh
   To remove it again:
@@ -163,7 +162,7 @@ COMPATIBILITY
   - Steam and Epic (also via Heroic/Legendary) versions: yes.
   - Microsoft Store / Game Pass version: no. Windows locks its files, so no mods can
     be installed into it. The setup tells you so.
-  - Game versions: this build was tested on 3.280.0. After a game update the mod
+  - Game versions: this build is for 3.300.1 only. After a game update the mod
     loader (ZHMModSDK) checks the game when it starts and turns mods off if they
     don't fit yet, so the game always still runs; install the HITMAN Co-op build made
     for the new version then. The co-op window says if anything it needs is missing.

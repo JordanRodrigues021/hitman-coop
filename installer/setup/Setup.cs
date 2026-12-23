@@ -31,15 +31,15 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("HITMAN Co-op")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Jordan Rodrigues. GPL-3.0-or-later.")]
 [assembly: AssemblyTrademark("HITMAN is a trademark of IO Interactive A/S. HITMAN Co-op is a fan project, not made or endorsed by IOI.")]
-[assembly: AssemblyVersion("0.15.0.0")]
-[assembly: AssemblyFileVersion("0.15.0.0")]
-[assembly: AssemblyInformationalVersion("0.15.0")]
+[assembly: AssemblyVersion("0.16.0.0")]
+[assembly: AssemblyFileVersion("0.16.0.0")]
+[assembly: AssemblyInformationalVersion("0.16.0")]
 
 namespace HitmanCoopSetup
 {
     static class Program
     {
-        public const string Version = "0.15.0";
+        public const string Version = "0.16.0";
         public const string Author = "Jordan Rodrigues";
         public const string Website = "https://github.com/JordanRodrigues021/hitman-coop";
         public const string Discord = "https://discord.gg/rQeHdpbKUp";
@@ -832,9 +832,9 @@ namespace HitmanCoopSetup
             Btn(card, m_Game == null ? "Browse..." : "Change", Pill.Kind.Secondary, card.Width - Theme.S(132), (card.Height - Theme.S(36)) / 2, Theme.S(112), Theme.S(36), ChangeGame);
 
             int y = Theme.S(318);
-            if (m_Game != null && !Payload.HasBuild(m_Game.Build) || m_Game != null && !m_Game.Version.StartsWith(m_Game.Build + "."))
+            if (m_Game != null && !m_Game.IsSupported)
             {
-                Lbl(m_Page, "\u26A0  There's no HITMAN Co-op build for game " + m_Game.Version + " yet. It installs, but co-op stays off until the game is updated.",
+                Lbl(m_Page, "\u26A0  HITMAN Co-op is for game " + m_Game.Build + ", and yours is " + m_Game.Version + ". It installs, but co-op stays off until you update the game.",
                     Theme.Ui(12.5f), Theme.Amber, Theme.S(110), y, W - Theme.S(220));
                 y += Theme.S(26);
             }
@@ -1337,7 +1337,7 @@ namespace HitmanCoopSetup
             Directory.CreateDirectory(dir);
             try { Payload.Prepare(); } catch { }
             m_Found = Games.FindAll();
-            m_Game = m_Found.FirstOrDefault() ?? new GameInstall { Path = @"C:\Program Files (x86)\Steam\steamapps\common\HITMAN 3", Store = "Steam", Version = "3.290.1" };
+            m_Game = m_Found.FirstOrDefault() ?? new GameInstall { Path = @"C:\Program Files (x86)\Steam\steamapps\common\HITMAN 3", Store = "Steam", Version = "3.300.1" };
             m_Ts = new TailscaleStatus { State = "Running", Address = "100.101.102.103", Name = "my-pc", Tailnet = "example.com" };
             m_Ts.Peers.Add(new TailscalePeer { Name = "partners-pc", Address = "100.88.77.66", Online = true, Shared = true });
             var pages = new List<KeyValuePair<string, Action>>

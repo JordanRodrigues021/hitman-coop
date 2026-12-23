@@ -41,5 +41,10 @@ add_subdirectory("${ZHMMODSDK_DEVPKG_DIR}" "${CMAKE_BINARY_DIR}/zhmmodsdk")
 add_subdirectory(core)
 add_subdirectory(plugin)
 
+# Pictures of the UI without the game (tools/uipreview): cmake --build _build --target uipreview
+if (EXISTS "${CMAKE_SOURCE_DIR}/ref/ZHMModSDK/ZHMModSDK/Src/Rendering/Renderers/Fonts")
+    add_subdirectory(tools/uipreview)
+endif ()
+
 install(TARGETS HitmanCoop RUNTIME DESTINATION mods)
 install(TARGETS coop_nettest RUNTIME DESTINATION .)
